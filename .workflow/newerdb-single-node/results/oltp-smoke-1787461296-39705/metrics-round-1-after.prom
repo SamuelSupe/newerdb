@@ -1,0 +1,41 @@
+# TYPE newerdb_ready gauge
+newerdb_ready 1
+# TYPE newerdb_connections_total counter
+newerdb_connections_total 4
+# TYPE newerdb_active_connections gauge
+newerdb_active_connections 4
+# TYPE newerdb_queries_total counter
+newerdb_queries_total 949
+# TYPE newerdb_query_errors_total counter
+newerdb_query_errors_total 0
+# TYPE newerdb_commits_total counter
+newerdb_commits_total 469
+# TYPE newerdb_fenced_total counter
+newerdb_fenced_total 0
+# TYPE newerdb_health_state gauge
+newerdb_health_state{state="alive"} 0
+newerdb_health_state{state="recovering"} 0
+newerdb_health_state{state="leaseholder"} 0
+newerdb_health_state{state="ready"} 1
+newerdb_health_state{state="fenced"} 0
+# TYPE newerdb_query_duration_seconds histogram
+newerdb_query_duration_seconds_bucket{le="0.001"} 232
+newerdb_query_duration_seconds_bucket{le="0.005"} 232
+newerdb_query_duration_seconds_bucket{le="0.01"} 574
+newerdb_query_duration_seconds_bucket{le="0.05"} 949
+newerdb_query_duration_seconds_bucket{le="0.1"} 949
+newerdb_query_duration_seconds_bucket{le="0.5"} 949
+newerdb_query_duration_seconds_bucket{le="1"} 949
+newerdb_query_duration_seconds_bucket{le="+Inf"} 949
+newerdb_query_duration_seconds_sum 9.063770
+newerdb_query_duration_seconds_count 949
+# TYPE newerdb_object_operations_total counter
+newerdb_object_operations_total{operation="read"} 1449
+newerdb_object_operations_total{operation="write"} 965
+newerdb_object_operations_total{operation="delete"} 1
+# TYPE newerdb_object_bytes_total counter
+newerdb_object_bytes_total{direction="read"} 436632
+newerdb_object_bytes_total{direction="write"} 407429
+# TYPE newerdb_block_cache_access_total counter
+newerdb_block_cache_access_total{result="hit"} 0
+newerdb_block_cache_access_total{result="miss"} 0

@@ -1,0 +1,24 @@
+[package]
+name = "newerdb-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+crc32c.workspace = true
+hex.workspace = true
+opendal.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

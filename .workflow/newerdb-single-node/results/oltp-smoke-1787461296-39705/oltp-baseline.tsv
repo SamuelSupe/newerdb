@@ -1,0 +1,2 @@
+round	elapsed_ms	operations	read_operations	update_operations	errors	tps	latency_samples	p50_us	p95_us	p99_us	queries_total_delta	query_errors_total_delta	commits_total_delta	query_duration_count_delta	query_duration_sum_seconds_delta	object_operations_read_delta	object_operations_write_delta	object_operations_delete_delta	object_bytes_read_delta	object_bytes_write_delta	object_operations_per_commit
+1	5005	938	469	469	0	187.386	938	9675	24152	32228	938	0	469	938	8.795635	1407	938	0	426422	380850	5.000000

@@ -1,0 +1,1 @@
+SELECT id,eid >= 0&ANDWe <> 'x';

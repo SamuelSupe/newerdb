@@ -1,0 +1,2 @@
+SELECT id, serS WHERE d >= 2 AND name> (1 >=(
+SELECT id, serS WHERE d >= 2 AND name> (1 >

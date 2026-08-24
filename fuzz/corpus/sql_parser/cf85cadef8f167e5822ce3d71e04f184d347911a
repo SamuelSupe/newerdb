@@ -1,0 +1,3 @@
+SELECT id, serS WHERE d >= 2 AND name> (1 >=(
+SELECT id, serS WHERE d >= 22 AND name> (
+SELECT id, serS WHERE d ANERE d >= 2 AND name> (1 >=D name> (1 >

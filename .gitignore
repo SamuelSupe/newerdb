@@ -1,0 +1,7 @@
+/target/
+/fuzz/target/
+/.cache/
+/.newerdb-cache/
+*.pem
+*.key
+.env

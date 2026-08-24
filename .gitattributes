@@ -1,0 +1,2 @@
+fuzz/artifacts/** binary
+fuzz/corpus/** binary

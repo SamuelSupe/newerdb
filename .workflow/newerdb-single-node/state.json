@@ -1,0 +1,17 @@
+{
+  "title": "NewerDB single-active durable OLTP workflow",
+  "slug": "newerdb-single-node",
+  "workflow": "newerdb-single-node",
+  "status": "in_progress",
+  "approval": "not_required",
+  "goal": "Implement a stateless single-active Rust OLTP database with OpenDAL-backed durable state, a bounded ANSI-shaped SQL boundary, and a custom TCP protocol.",
+  "packets": {
+    "WP-001": "in_progress",
+    "WP-002": "in_progress",
+    "WP-003": "in_progress",
+    "WP-004": "in_progress",
+    "WP-005": "in_progress",
+    "WP-006": "in_progress"
+  },
+  "verification": "full-workspace-188-passed-0-failed-1-ignored; durable-recovery-29; storage-15; engine-behavior-73; order-by-spill-5; distinct-spill-2; set-operation-spill-streaming-3; streaming-hash-probe-3; row-store-spill-cleanup-passed; sql-cargo-fuzz-60s-passed; strict-all-target-clippy-fmt-passed; bounded-s3-temporary-retry-gates-passed; minio-expanded-physical-index-handoff-passed; minio-network-partition-passed; minio-snapshot-prune-restore-isolation-passed; tls-auth-cancel-limiter-expiry-runtime-passed; minio-100k-256-64-60s-saturation-passed; formal-scale-wan-provider-security-protocol-fuzz-soak-pending"
+}

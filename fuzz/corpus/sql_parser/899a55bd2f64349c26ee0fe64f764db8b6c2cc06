@@ -1,0 +1,1 @@
+SELECT id, name FROM sers WHERE id >= 1 AND naAe <> 'x';

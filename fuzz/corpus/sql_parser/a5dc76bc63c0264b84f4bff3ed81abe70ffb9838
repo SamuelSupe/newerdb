@@ -1,0 +1,1 @@
+SELECT i WHERE id>= 1 AND name>=(1 >= 

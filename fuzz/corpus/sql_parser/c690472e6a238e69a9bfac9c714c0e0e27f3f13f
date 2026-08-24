@@ -1,0 +1,2 @@
+SELECT e>id >= 1AND name <> 'OM?
+> 'OM?

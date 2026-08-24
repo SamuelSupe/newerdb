@@ -1,0 +1,1 @@
+SELECT id, name s WH users WHERE id >= 2 AND name <> 'O

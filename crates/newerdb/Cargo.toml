@@ -1,0 +1,22 @@
+[package]
+name = "newerdb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+newerdb-engine = { path = "../newerdb-engine" }
+newerdb-protocol = { path = "../newerdb-protocol" }
+newerdb-storage = { path = "../newerdb-storage" }
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[lints]
+workspace = true

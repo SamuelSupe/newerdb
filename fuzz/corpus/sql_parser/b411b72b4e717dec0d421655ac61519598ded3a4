@@ -1,0 +1,1 @@
+SELECT id, name FROM userS WHERE id EXCEPT>= 1 AND name>= 1 >= 

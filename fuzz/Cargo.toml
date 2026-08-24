@@ -1,0 +1,31 @@
+[package]
+name = "newerdb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Keep cargo-fuzz's package isolated from the production workspace.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+newerdb-protocol = { path = "../crates/newerdb-protocol" }
+newerdb-sql = { path = "../crates/newerdb-sql" }
+tokio = { version = "1.47", features = ["io-util", "rt"] }
+
+[[bin]]
+name = "sql_parser"
+path = "targets/sql_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_frame"
+path = "targets/protocol_frame.rs"
+test = false
+doc = false
+bench = false

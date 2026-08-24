@@ -1,0 +1,53 @@
+{
+  "started_at_ms": 1787461442127,
+  "finished_at_ms": 1787461447912,
+  "preload_ms": 271,
+  "config": {
+    "rows": 2000,
+    "connections": 4,
+    "active_connections": 2,
+    "rounds": 1,
+    "duration_secs": 5,
+    "batch_rows": 250,
+    "max_latency_samples": 100000,
+    "query_timeout_secs": 30,
+    "address": "host.docker.internal:17462",
+    "metrics_address": "host.docker.internal:17463",
+    "database": "NEWERDB",
+    "username": "admin",
+    "table": "__NEWERDB_OLTP_BASELINE",
+    "seed": 1,
+    "result_dir": "/results",
+    "password_injected": true
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "elapsed_ms": 5005,
+      "operations": 938,
+      "read_operations": 469,
+      "update_operations": 469,
+      "errors": 0,
+      "tps": 187.38625981156304,
+      "latency_samples": 938,
+      "p50_us": 9675,
+      "p95_us": 24152,
+      "p99_us": 32228,
+      "metrics": {
+        "queries_total": 938.0,
+        "query_errors_total": 0.0,
+        "commits_total": 469.0,
+        "query_duration_count": 938.0,
+        "query_duration_sum_seconds": 8.795635,
+        "object_operations_read_total": 1407.0,
+        "object_operations_write_total": 938.0,
+        "object_operations_delete_total": 0.0,
+        "object_bytes_read_total": 426422.0,
+        "object_bytes_write_total": 380850.0,
+        "object_operations_per_commit": 5.0
+      },
+      "metrics_before_file": "/results/metrics-round-1-before.prom",
+      "metrics_after_file": "/results/metrics-round-1-after.prom"
+    }
+  ]
+}

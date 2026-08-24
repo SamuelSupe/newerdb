@@ -1,0 +1,13 @@
+[package]
+name = "newerdb-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A small, dependency-free hand-written SQL lexer and parser for NewerDB"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

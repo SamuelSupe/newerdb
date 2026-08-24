@@ -1,0 +1,1 @@
+SECT id, name FROM userS W id >= 1 AND name>= 1 x';

@@ -1,0 +1,1 @@
+SELECT id, name FROM userid, ERE LAG>= 1 AND name>=CT id;
