@@ -3010,6 +3010,10 @@ async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
         .await
         .expect("automatic L0 compaction session should open");
     for version in 1..=9 {
+        engine_a
+            .renew_lease()
+            .await
+            .expect("long-running compaction scenario should renew its lease");
         execute(
             &engine_a,
             &mut session_a,

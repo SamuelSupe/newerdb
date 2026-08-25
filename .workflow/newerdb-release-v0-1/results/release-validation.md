@@ -110,6 +110,23 @@ Archive: `dist/newerdb-0.1.0-aarch64-unknown-linux-gnu.tar.gz`
 - The daemon-backed `oltp_baseline` integration test, because no configured
   object-store service was supplied for this bounded validation run.
 
+## Post-publish GitHub CI hardening
+
+The slow-runner mitigation for
+`automatic_l0_compaction_preserves_l1_and_index_tombstones` was validated in
+an OrbStack `linux/arm64` `rust:1.97.1-bookworm` container
+(`aarch64-unknown-linux-gnu`):
+
+- Exact test command: PASS, 1 passed, 0 failed, 36 filtered, 1m33.134s.
+- `cargo fmt --all -- --check`: PASS, 0.233s.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`:
+  PASS, 13.146s.
+- `cargo test --workspace --all-targets --all-features`: PASS, 215 passed,
+  0 failed, 1 ignored, 38.943s.
+
+The lease renewal call is test-only hardening for slow CI runners; it does not
+change production code paths or the published release binaries.
+
 ## Overall result
 
 The bounded v0.1.0 release gate is GREEN: format, Clippy, workspace tests, and
