@@ -26,7 +26,7 @@ crc32c = "0.6"
 hex = "0.4"
 opendal = { version = "=0.58.2", default-features = false, features = ["executors-tokio", "http-transport-reqwest", "layers-retry", "layers-timeout", "services-fs", "services-s3"] }
 parking_lot = "0.12"
-rand = "0.9"
+rand = "0.10"
 rust_decimal = { version = "1.37", features = ["serde-with-str"] }
 rustls = "0.23"
 rustls-pemfile = "2.2"
