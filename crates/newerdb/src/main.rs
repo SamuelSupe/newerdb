@@ -131,6 +131,10 @@ struct SqlArgs {
     tls_ca: Option<PathBuf>,
     #[arg(long, env = "NEWERDB_TLS_SERVER_NAME")]
     tls_server_name: Option<String>,
+    #[arg(long, env = "NEWERDB_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, env = "NEWERDB_TLS_KEY")]
+    tls_key: Option<PathBuf>,
     #[arg(short = 'c', long)]
     command: Option<String>,
 }
@@ -399,9 +403,34 @@ async fn run_sql(mut args: SqlArgs) -> Result<()> {
                     .context("add certificate to TLS root store")?;
             }
         }
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let config = match (&args.tls_cert, &args.tls_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let mut cert_reader = BufReader::new(File::open(cert_path).with_context(|| {
+                    format!("open TLS client certificate {}", cert_path.display())
+                })?);
+                let certificates = rustls_pemfile::certs(&mut cert_reader)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .with_context(|| {
+                        format!("parse TLS client certificate {}", cert_path.display())
+                    })?;
+                if certificates.is_empty() {
+                    bail!("TLS client certificate file contains no certificates");
+                }
+                let private_key = rustls_pemfile::private_key(&mut BufReader::new(
+                    File::open(key_path).with_context(|| {
+                        format!("open TLS client private key {}", key_path.display())
+                    })?,
+                ))
+                .with_context(|| format!("parse TLS client private key {}", key_path.display()))?
+                .context("TLS client private key file contains no supported key")?;
+                builder
+                    .with_client_auth_cert(certificates, private_key)
+                    .context("build mTLS client configuration")?
+            }
+            (None, None) => builder.with_no_client_auth(),
+            _ => bail!("--tls-cert and --tls-key must be configured together"),
+        };
         let server_name = rustls::pki_types::ServerName::try_from(
             args.tls_server_name
                 .clone()
@@ -413,6 +442,9 @@ async fn run_sql(mut args: SqlArgs) -> Result<()> {
             .await
             .context("TLS handshake")?;
         return run_session(stream, args).await;
+    }
+    if args.tls_cert.is_some() || args.tls_key.is_some() {
+        bail!("TLS client certificates require --tls or a newerdbs:// URL");
     }
     run_session(stream, args).await
 }

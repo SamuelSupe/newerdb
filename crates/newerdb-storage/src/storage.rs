@@ -319,6 +319,21 @@ impl Storage {
         self.read(path).await
     }
 
+    /// Read an immutable, independently checksummed object without first
+    /// resolving an ETag. Mutable heads and leases must continue to use
+    /// [`Storage::read_object`] so their bytes stay paired with a version token.
+    pub async fn read_immutable_object(&self, path: &str) -> Result<ObjectBytes, StorageError> {
+        self.inject_fault(FaultOperation::Read, path).await?;
+        let data = self
+            .operator
+            .read(path)
+            .await
+            .map_err(|err| map_read_error(path, err))?
+            .to_vec();
+        self.metrics.record_read(data.len());
+        Ok(ObjectBytes { data, etag: None })
+    }
+
     pub(crate) async fn read(&self, path: &str) -> Result<ObjectBytes, StorageError> {
         self.inject_fault(FaultOperation::Read, path).await?;
         let (data, etag) = if self.is_process_local() {
@@ -373,6 +388,51 @@ impl Storage {
         Ok(ObjectBytes { data, etag })
     }
 
+    /// Verify that a mutable object's version still matches a previously
+    /// validated ETag without downloading its body again.
+    pub(crate) async fn assert_etag(
+        &self,
+        path: &str,
+        expected_etag: &str,
+    ) -> Result<(), StorageError> {
+        self.inject_fault(FaultOperation::Read, path).await?;
+        if expected_etag.is_empty() {
+            return Err(StorageError::MissingEtag {
+                path: path.to_string(),
+            });
+        }
+        if self.is_process_local() {
+            let data = self
+                .operator
+                .read(path)
+                .await
+                .map_err(|err| map_read_error(path, err))?
+                .to_vec();
+            if content_etag(&data) != expected_etag {
+                return Err(StorageError::Conflict {
+                    path: path.to_string(),
+                });
+            }
+            self.metrics.record_read(data.len());
+            return Ok(());
+        }
+
+        let meta = self
+            .operator
+            .stat(path)
+            .await
+            .map_err(|err| map_read_error(path, err))?;
+        let current_etag = meta.etag().ok_or_else(|| StorageError::MissingEtag {
+            path: path.to_string(),
+        })?;
+        if current_etag != expected_etag {
+            return Err(StorageError::Conflict {
+                path: path.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) async fn write_immutable(
         &self,
         path: &str,
@@ -382,23 +442,17 @@ impl Storage {
             .await?;
         if self.is_process_local() {
             let version_key = self.version_key(path);
-            let known = self.local_versions.lock().await.contains_key(&version_key);
-            if !known {
-                if let Err(err) = self.operator.stat(path).await {
-                    if !StorageError::is_not_found(&err) {
-                        return Err(err.into());
-                    }
-                } else {
+            let mut versions = self.local_versions.lock().await;
+            match self.operator.stat(path).await {
+                Ok(_) => {
                     return Err(StorageError::Conflict {
                         path: path.to_string(),
                     });
                 }
-            }
-            let mut versions = self.local_versions.lock().await;
-            if versions.contains_key(&version_key) {
-                return Err(StorageError::Conflict {
-                    path: path.to_string(),
-                });
+                Err(err) if StorageError::is_not_found(&err) => {
+                    versions.remove(&version_key);
+                }
+                Err(err) => return Err(err.into()),
             }
             let etag = content_etag(&data);
             self.operator
@@ -476,31 +530,15 @@ impl Storage {
         }
         if self.is_process_local() {
             let version_key = self.version_key(path);
-            let known = self.local_versions.lock().await.get(&version_key).cloned();
-            let mut versions = if let Some(etag) = known {
-                let mut versions = self.local_versions.lock().await;
-                if versions.get(&version_key).is_none() {
-                    versions.insert(version_key.clone(), etag.clone());
-                }
-                versions
-            } else {
-                let current = self.read(path).await?;
-                let etag = current.etag.ok_or_else(|| StorageError::MissingEtag {
-                    path: path.to_string(),
-                })?;
-                let mut versions = self.local_versions.lock().await;
-                versions
-                    .entry(version_key.clone())
-                    .or_insert_with(|| etag.clone());
-                versions
-            };
-            let current =
-                versions
-                    .get(&version_key)
-                    .cloned()
-                    .ok_or_else(|| StorageError::MissingEtag {
-                        path: path.to_string(),
-                    })?;
+            let mut versions = self.local_versions.lock().await;
+            let current_data = self
+                .operator
+                .read(path)
+                .await
+                .map_err(|err| map_read_error(path, err))?
+                .to_vec();
+            let current = content_etag(&current_data);
+            versions.insert(version_key.clone(), current.clone());
             if current != expected_etag {
                 return Err(StorageError::Conflict {
                     path: path.to_string(),
@@ -854,6 +892,62 @@ mod tests {
                 deletes: 1,
                 ..StorageMetricsSnapshot::default()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_memory_storages_isolate_immutable_versions() {
+        let path = format!("isolated-memory/{}/object", Uuid::now_v7());
+        let storage_a = Storage::new(
+            Operator::new(services::Memory::default()).expect("first memory operator"),
+        )
+        .expect("first memory storage");
+        let storage_b = Storage::new(
+            Operator::new(services::Memory::default()).expect("second memory operator"),
+        )
+        .expect("second memory storage");
+        let data_a = b"backend-a".to_vec();
+        let data_b = b"backend-b".to_vec();
+
+        storage_a
+            .write_immutable(&path, data_a.clone())
+            .await
+            .expect("first backend immutable write");
+        let created_b = storage_b
+            .write_immutable(&path, data_b.clone())
+            .await
+            .expect("second empty backend immutable write");
+
+        assert_eq!(
+            storage_a.read(&path).await.expect("read backend A").data,
+            data_a
+        );
+        assert_eq!(
+            storage_b.read(&path).await.expect("read backend B").data,
+            data_b
+        );
+
+        let etag_b = created_b.etag.as_deref().expect("second backend ETag");
+        let replacement_b = b"backend-b-cas".to_vec();
+        storage_b
+            .write_if_match(&path, etag_b, replacement_b.clone())
+            .await
+            .expect("CAS using the second backend ETag");
+        assert_eq!(
+            storage_a
+                .read(&path)
+                .await
+                .expect("read backend A after CAS")
+                .data,
+            data_a
+        );
+        assert_eq!(
+            storage_b
+                .read(&path)
+                .await
+                .expect("read backend B after CAS")
+                .data,
+            replacement_b
         );
     }
 }

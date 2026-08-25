@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -351,6 +351,8 @@ impl Transaction {
 pub struct DatabaseRuntime {
     pub committed_sequence: u64,
     tables: HashMap<Uuid, BTreeMap<Key, Vec<RowVersion>>>,
+    table_row_counts: HashMap<Uuid, u64>,
+    unknown_table_row_counts: HashSet<Uuid>,
     history: VecDeque<CommittedWriteSet>,
     active_snapshots: Arc<ActiveSnapshots>,
 }
@@ -369,6 +371,35 @@ impl DatabaseRuntime {
     #[must_use]
     pub fn oldest_active_snapshot(&self) -> Option<u64> {
         self.active_snapshots.oldest_read_sequence()
+    }
+
+    #[must_use]
+    pub fn current_row_count(&self, table_id: Uuid) -> Option<u64> {
+        (!self.unknown_table_row_counts.contains(&table_id))
+            .then(|| self.table_row_counts.get(&table_id).copied().unwrap_or(0))
+    }
+
+    #[must_use]
+    pub fn visible_row_count(&self, transaction: &Transaction, table_id: Uuid) -> Option<u64> {
+        (transaction.read_sequence() == self.committed_sequence && transaction.mutations.is_empty())
+            .then(|| self.current_row_count(table_id))
+            .flatten()
+    }
+
+    pub fn restore_checkpoint_row_count(&mut self, table_id: Uuid, count: Option<u64>) {
+        if let Some(count) = count {
+            self.unknown_table_row_counts.remove(&table_id);
+            self.table_row_counts.insert(table_id, count);
+        } else {
+            self.table_row_counts.remove(&table_id);
+            self.unknown_table_row_counts.insert(table_id);
+        }
+    }
+
+    pub fn invalidate_row_counts<'a>(&mut self, table_ids: impl IntoIterator<Item = &'a Uuid>) {
+        for table_id in table_ids {
+            self.restore_checkpoint_row_count(*table_id, None);
+        }
     }
 
     #[must_use]
@@ -579,10 +610,31 @@ impl DatabaseRuntime {
         for mutation in mutations {
             let table_id = mutation.table_id();
             let key = mutation.key().clone();
+            let existed = self.get_latest(table_id, &key).is_some();
             let row = match mutation {
                 Mutation::Put { row, .. } => Some(row.clone()),
                 Mutation::Delete { .. } => None,
             };
+            if let Some(count) = self.table_row_counts.get_mut(&table_id)
+                && !self.unknown_table_row_counts.contains(&table_id)
+            {
+                match (existed, row.is_some()) {
+                    (false, true) => {
+                        *count = count
+                            .checked_add(1)
+                            .ok_or_else(|| EngineError::new("22003", "table row count overflow"))?;
+                    }
+                    (true, false) => {
+                        *count = count.checked_sub(1).ok_or_else(|| {
+                            EngineError::new("XX001", "table row count underflow")
+                        })?;
+                    }
+                    _ => {}
+                }
+            } else if !self.unknown_table_row_counts.contains(&table_id) {
+                let count = u64::from(row.is_some() && !existed);
+                self.table_row_counts.insert(table_id, count);
+            }
             self.tables
                 .entry(table_id)
                 .or_default()
@@ -656,6 +708,9 @@ impl DatabaseRuntime {
         sequence: u64,
         rows: Vec<(Key, Row)>,
     ) -> EngineResult<()> {
+        let row_count = u64::try_from(rows.len())
+            .map_err(|_| EngineError::new("22003", "table row count overflow"))?;
+        self.restore_checkpoint_row_count(table_id, Some(row_count));
         self.restore_checkpoint_entries(
             table_id,
             sequence,
@@ -698,7 +753,13 @@ impl DatabaseRuntime {
     }
 
     pub fn evict_checkpoint_table(&mut self, table_id: Uuid, sequence: u64) -> usize {
-        if self.active_snapshot_count() != 0 {
+        // The checkpoint can serve snapshots at or after its sequence. Only an
+        // older active snapshot still depends on the pre-checkpoint versions
+        // retained in this runtime.
+        if self
+            .oldest_active_snapshot()
+            .is_some_and(|oldest| oldest < sequence)
+        {
             return 0;
         }
         self.prune_inactive_versions();
@@ -718,8 +779,40 @@ impl DatabaseRuntime {
         evicted
     }
 
+    pub fn evict_checkpoint_keys(&mut self, table_id: Uuid, sequence: u64, keys: &[Key]) -> usize {
+        if self
+            .oldest_active_snapshot()
+            .is_some_and(|oldest| oldest < sequence)
+        {
+            return 0;
+        }
+        let Some(rows) = self.tables.get_mut(&table_id) else {
+            return 0;
+        };
+        let mut evicted = 0;
+        for key in keys {
+            let remove_key = if let Some(versions) = rows.get_mut(key) {
+                let before = versions.len();
+                versions.retain(|version| version.sequence > sequence);
+                evicted += before - versions.len();
+                versions.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                rows.remove(key);
+            }
+        }
+        if rows.is_empty() {
+            self.tables.remove(&table_id);
+        }
+        evicted
+    }
+
     pub fn drop_table_data(&mut self, table_id: Uuid) {
         self.tables.remove(&table_id);
+        self.table_row_counts.remove(&table_id);
+        self.unknown_table_row_counts.remove(&table_id);
         for write_set in &mut self.history {
             write_set.writes.retain(|(table, _)| *table != table_id);
         }

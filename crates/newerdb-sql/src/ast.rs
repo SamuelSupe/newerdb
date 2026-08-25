@@ -192,8 +192,18 @@ pub enum TableConstraint {
         columns: Vec<Ident>,
         references: QualifiedName,
         referenced_columns: Vec<Ident>,
+        on_delete: ReferentialAction,
+        on_update: ReferentialAction,
     },
     Check(Expr),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReferentialAction {
+    #[default]
+    Restrict,
+    Cascade,
+    SetNull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

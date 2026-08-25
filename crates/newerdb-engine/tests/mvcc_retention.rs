@@ -225,3 +225,40 @@ fn pruned_checkpoint_tombstone_survives_lazy_checkpoint_restore() {
     restored.prune_inactive_versions();
     assert_eq!(restored.get_latest(TABLE_ID, &key(1)), None);
 }
+
+#[test]
+fn targeted_checkpoint_eviction_preserves_newer_versions_and_old_snapshots() {
+    let mut runtime = DatabaseRuntime::default();
+    runtime
+        .restore_checkpoint_sequence(5)
+        .expect("checkpoint sequence should initialize the runtime");
+    runtime
+        .restore_checkpoint_table(
+            TABLE_ID,
+            5,
+            vec![
+                (key(1), vec![Value::BigInt(10)]),
+                (key(2), vec![Value::BigInt(20)]),
+            ],
+        )
+        .expect("checkpoint rows should restore");
+    runtime
+        .apply(6, &[put(1, 11)])
+        .expect("newer row version should apply");
+
+    assert_eq!(runtime.evict_checkpoint_keys(TABLE_ID, 5, &[key(1)]), 0);
+    assert_eq!(runtime.retained_row_version_count(), 2);
+    let current = runtime.begin(IsolationLevel::Serializable);
+    assert_eq!(current_value(&runtime, &current, 1), 11);
+    assert_eq!(current_value(&runtime, &current, 2), 20);
+    drop(current);
+
+    let old_snapshot = runtime.begin(IsolationLevel::Serializable);
+    runtime
+        .apply(7, &[put(3, 30)])
+        .expect("runtime should advance past the old snapshot");
+    assert_eq!(runtime.evict_checkpoint_keys(TABLE_ID, 7, &[key(2)]), 0);
+    assert_eq!(current_value(&runtime, &old_snapshot, 2), 20);
+    drop(old_snapshot);
+    assert_eq!(runtime.evict_checkpoint_keys(TABLE_ID, 7, &[key(2)]), 1);
+}

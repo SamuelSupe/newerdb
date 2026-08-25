@@ -14,9 +14,10 @@ use newerdb_storage::{
     CLOCK_SKEW_MS, DatabaseStore, FaultInjector, FaultOperation, GarbageCollector, IndexMutation,
     InstanceDescriptor, InstanceStore, LEASE_TTL_MS, ObjectKind, RowMutation, SnapshotStore,
     Storage, StorageConfig, StorageMetrics, StorageMetricsSnapshot, SystemStore, WalBatch,
-    build_operator, build_storage, database_head_key, decode_object, system_manifest_key,
-    system_sst_key, system_wal_key,
+    build_operator, build_storage, database_head_key, decode_envelope, decode_object,
+    encode_object, manifest_key, system_manifest_key, system_sst_key, system_wal_key,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 struct TempFs {
@@ -43,6 +44,68 @@ impl Drop for TempFs {
 
 fn parse(sql: &str) -> Statement {
     parse_one(sql).unwrap_or_else(|error| panic!("{sql} should parse: {error}"))
+}
+
+fn checksum(bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    hex::encode(digest.finalize())
+}
+
+async fn rewrite_active_manifest_without_row_bloom(storage: &Storage, database_id: Uuid) -> String {
+    let database = DatabaseStore::from_storage(storage.clone(), database_id.to_string())
+        .expect("database store should initialize");
+    let mut head = database
+        .head()
+        .await
+        .expect("database head should be readable");
+    let current_pointer = head
+        .manifest
+        .as_ref()
+        .expect("database head should reference a manifest")
+        .clone();
+    let current = storage
+        .read_object(&current_pointer.key)
+        .await
+        .expect("current manifest should be readable");
+    let envelope = decode_envelope(&current.data).expect("current manifest envelope should decode");
+    let mut payload: serde_json::Value =
+        serde_json::from_slice(&envelope.payload).expect("current manifest JSON should decode");
+    for file in payload
+        .get_mut("files")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("manifest should contain files")
+    {
+        let object = file
+            .as_object_mut()
+            .expect("manifest file should be a JSON object");
+        object.remove("bloom_filter");
+        object.remove("bloom_hashes");
+    }
+    let legacy_payload = serde_json::to_vec(&payload).expect("legacy manifest JSON should encode");
+    let legacy_id = format!("legacy-v1-{}", Uuid::now_v7());
+    let legacy_key = manifest_key(&database_id.to_string(), &legacy_id);
+    let legacy = storage
+        .put_immutable(&legacy_key, ObjectKind::Manifest, &legacy_payload)
+        .await
+        .expect("legacy manifest should be persisted");
+
+    let pointer = head
+        .manifest
+        .as_mut()
+        .expect("database head should reference a manifest");
+    pointer.key.clone_from(&legacy_key);
+    pointer.checksum = checksum(&legacy.data);
+    storage
+        .operator()
+        .write(
+            &database_head_key(&database_id.to_string()),
+            encode_object(ObjectKind::DatabaseHead, &head)
+                .expect("legacy database head should encode"),
+        )
+        .await
+        .expect("legacy database head should be activated");
+    legacy_key
 }
 
 async fn execute(
@@ -1528,7 +1591,7 @@ async fn current_checkpoint_evicts_idle_baseline_and_reloads_from_block_cache() 
     let after_checkpoint = metrics.snapshot();
     let (current_before, max_bytes) = engine.sst_block_cache_usage().await;
     assert_eq!(current_before, 0, "checkpoint publication should stay lazy");
-    assert_eq!(max_bytes, 64 * 1024 * 1024);
+    assert_eq!(max_bytes, 512 * 1024 * 1024);
 
     assert_eq!(
         query_rows(
@@ -1562,7 +1625,7 @@ async fn current_checkpoint_evicts_idle_baseline_and_reloads_from_block_cache() 
         "decoded SST payload should occupy the cache"
     );
     assert!(current_after <= max_bytes);
-    assert_eq!(max_bytes, 64 * 1024 * 1024);
+    assert_eq!(max_bytes, 512 * 1024 * 1024);
 
     assert_eq!(
         query_rows(
@@ -1703,7 +1766,8 @@ async fn post_checkpoint_update_delete_survive_eviction_and_reload() {
 }
 
 #[tokio::test]
-async fn active_snapshot_delays_current_checkpoint_baseline_eviction() {
+#[allow(clippy::too_many_lines)]
+async fn snapshot_at_checkpoint_sequence_reloads_evicted_baseline() {
     let (_temp_fs, _storage_config, engine, metrics) =
         setup_empty_durable_engine("active-checkpoint-snapshot-test").await;
     let mut writer = engine
@@ -1769,14 +1833,15 @@ async fn active_snapshot_delays_current_checkpoint_baseline_eviction() {
         ]]
     );
     let after_active_read = metrics.snapshot();
-    assert_eq!(after_active_read.reads, before_active_read.reads);
+    assert_eq!(after_active_read.reads - before_active_read.reads, 1);
     assert_eq!(
         after_active_read.block_cache_hits,
         before_active_read.block_cache_hits
     );
     assert_eq!(
-        after_active_read.block_cache_misses,
-        before_active_read.block_cache_misses
+        after_active_read.block_cache_misses - before_active_read.block_cache_misses,
+        1,
+        "a snapshot at the checkpoint sequence may reload the durable baseline"
     );
 
     execute(&engine, &mut snapshot, "ROLLBACK")
@@ -1799,11 +1864,93 @@ async fn active_snapshot_delays_current_checkpoint_baseline_eviction() {
         ]]
     );
     let after_reload = metrics.snapshot();
-    assert_eq!(after_reload.reads - before_reload.reads, 1);
+    assert_eq!(after_reload.reads, before_reload.reads);
     assert_eq!(
-        after_reload.block_cache_misses - before_reload.block_cache_misses,
+        after_reload.block_cache_misses,
+        before_reload.block_cache_misses
+    );
+    assert_eq!(
+        after_reload.block_cache_hits - before_reload.block_cache_hits,
         1,
-        "the first read after snapshot release should load the evicted baseline"
+        "the read after snapshot release should reuse the decoded checkpoint block"
+    );
+}
+
+#[tokio::test]
+async fn older_snapshot_delays_checkpoint_baseline_eviction() {
+    let (_temp_fs, _storage_config, engine, metrics) =
+        setup_empty_durable_engine("older-checkpoint-snapshot-test").await;
+    let mut writer = engine
+        .open_session(1, "NEWERDB", "test_user")
+        .await
+        .expect("writer session should open");
+    execute(
+        &engine,
+        &mut writer,
+        "CREATE TABLE older_checkpoint_rows (id BIGINT PRIMARY KEY, note TEXT NOT NULL)",
+    )
+    .await
+    .expect("older snapshot table should be created");
+    execute(
+        &engine,
+        &mut writer,
+        "INSERT INTO older_checkpoint_rows VALUES (1, 'before')",
+    )
+    .await
+    .expect("older snapshot source row should be committed");
+
+    let mut snapshot = engine
+        .open_session(2, "NEWERDB", "test_user")
+        .await
+        .expect("snapshot session should open");
+    execute(&engine, &mut snapshot, "BEGIN")
+        .await
+        .expect("snapshot transaction should begin");
+    execute(
+        &engine,
+        &mut writer,
+        "UPDATE older_checkpoint_rows SET note = 'after' WHERE id = 1",
+    )
+    .await
+    .expect("newer row version should commit");
+
+    engine
+        .checkpoint_all()
+        .await
+        .expect("checkpoint with an older snapshot should succeed");
+    let before_read = metrics.snapshot();
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut snapshot,
+                "SELECT id, note FROM older_checkpoint_rows WHERE id = 1",
+            )
+            .await
+            .expect("older snapshot should retain its visible row"),
+        ),
+        vec![vec![Value::BigInt(1), Value::String("before".to_owned())]]
+    );
+    let after_read = metrics.snapshot();
+    assert_eq!(
+        after_read.reads, before_read.reads,
+        "an older snapshot must keep its pre-checkpoint runtime version"
+    );
+
+    execute(&engine, &mut snapshot, "ROLLBACK")
+        .await
+        .expect("older snapshot should end");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut snapshot,
+                "SELECT id, note FROM older_checkpoint_rows WHERE id = 1",
+            )
+            .await
+            .expect("fresh read should see the checkpointed update"),
+        ),
+        vec![vec![Value::BigInt(1), Value::String("after".to_owned())]]
     );
 }
 
@@ -2232,6 +2379,304 @@ async fn incremental_checkpoint_retains_l1_and_applies_l0_changes_after_recovery
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn fresh_recovery_uses_l0_row_bloom_to_prune_an_absent_point_key() {
+    let (_temp_fs, storage_config, engine_a, _metrics) =
+        setup_empty_durable_engine("l0-row-bloom-recovery-test").await;
+    let mut session_a = engine_a
+        .open_session(111, "NEWERDB", "test_user")
+        .await
+        .expect("L0 Bloom session should open");
+    execute(
+        &engine_a,
+        &mut session_a,
+        "CREATE TABLE l0_bloom_rows (id BIGINT PRIMARY KEY, note TEXT NOT NULL)",
+    )
+    .await
+    .expect("L0 Bloom table should be created");
+    execute(
+        &engine_a,
+        &mut session_a,
+        "INSERT INTO l0_bloom_rows VALUES (1, 'baseline-low'), (100, 'baseline-high')",
+    )
+    .await
+    .expect("baseline rows should commit");
+    let catalog = engine_a.catalog_snapshot().await;
+    let database_id = catalog
+        .database("NEWERDB")
+        .expect("database should exist")
+        .id;
+    let table_id = catalog
+        .database("NEWERDB")
+        .expect("database should exist")
+        .schemas["PUBLIC"]
+        .tables["L0_BLOOM_ROWS"]
+        .id;
+    drop(catalog);
+    engine_a
+        .checkpoint_all()
+        .await
+        .expect("baseline checkpoint should succeed");
+
+    execute(
+        &engine_a,
+        &mut session_a,
+        "UPDATE l0_bloom_rows SET note = 'updated-low' WHERE id = 1",
+    )
+    .await
+    .expect("low-key update should commit");
+    execute(
+        &engine_a,
+        &mut session_a,
+        "UPDATE l0_bloom_rows SET note = 'updated-high' WHERE id = 100",
+    )
+    .await
+    .expect("high-key update should commit");
+    engine_a
+        .checkpoint_all()
+        .await
+        .expect("incremental L0 checkpoint should succeed");
+
+    let storage_b = build_storage(&storage_config).expect("fresh storage should initialize");
+    let manifest = read_manifest(&storage_b, database_id).await;
+    let l1_files = manifest
+        .files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.level == 1)
+        .collect::<Vec<_>>();
+    let l0_files = manifest
+        .files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.level == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(l1_files.len(), 1, "baseline should have one L1 SST");
+    assert_eq!(l0_files.len(), 1, "both updates should share one L0 SST");
+    let l0 = l0_files[0];
+    assert!(
+        l0.min_key.as_ref().is_some_and(|minimum| {
+            l0.max_key.as_ref().is_some_and(|maximum| minimum < maximum)
+        }),
+        "the L0 SST should span the absent point key"
+    );
+    let absent_key =
+        serde_json::to_vec(&vec![Value::BigInt(101)]).expect("absent primary key should encode");
+    assert!(
+        l0.min_key
+            .as_ref()
+            .is_some_and(|minimum| absent_key.as_slice() >= minimum.as_slice())
+            && l0
+                .max_key
+                .as_ref()
+                .is_some_and(|maximum| absent_key.as_slice() <= maximum.as_slice()),
+        "the absent key must fall inside the L0 range so only Bloom can prune it"
+    );
+    assert!(!l0.bloom_filter.is_empty());
+    assert!(l0.bloom_hashes > 0);
+
+    let metrics = storage_b.metrics();
+    let engine_b = Engine::recover_at(
+        storage_b,
+        "node-l0-row-bloom",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("fresh recovery should load the L0 Bloom manifest");
+    let baseline = metrics.snapshot();
+    let mut session_b = engine_b
+        .open_session(112, "NEWERDB", "test_user")
+        .await
+        .expect("fresh L0 Bloom session should open");
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT id FROM l0_bloom_rows WHERE id = 101",
+            )
+            .await
+            .expect("absent point lookup should succeed"),
+        ),
+        Vec::<Row>::new()
+    );
+    let after_absent = metrics.snapshot();
+    assert_eq!(
+        after_absent.reads - baseline.reads,
+        l1_files.len() as u64,
+        "the explicit miss should read the range-only L1 SST but skip the L0 SST by Bloom"
+    );
+    assert_eq!(
+        after_absent.block_cache_misses - baseline.block_cache_misses,
+        l1_files.len() as u64
+    );
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT id, note FROM l0_bloom_rows WHERE id = 100",
+            )
+            .await
+            .expect("L0 point hit should succeed"),
+        ),
+        vec![vec![
+            Value::BigInt(100),
+            Value::String("updated-high".to_owned())
+        ]]
+    );
+    let after_hit = metrics.snapshot();
+    assert_eq!(
+        after_hit.reads - after_absent.reads,
+        l0_files.len() as u64,
+        "a matching L0 key should read its SST after the Bloom-pruned miss"
+    );
+    assert_eq!(
+        after_hit.block_cache_misses - after_absent.block_cache_misses,
+        l0_files.len() as u64
+    );
+}
+
+#[tokio::test]
+async fn fresh_recovery_accepts_v1_manifest_without_row_bloom_fields() {
+    let (_temp_fs, storage_config, engine_a, _metrics) =
+        setup_empty_durable_engine("legacy-v1-manifest-recovery-test").await;
+    let mut session_a = engine_a
+        .open_session(113, "NEWERDB", "test_user")
+        .await
+        .expect("legacy manifest session should open");
+    execute(
+        &engine_a,
+        &mut session_a,
+        "CREATE TABLE legacy_manifest_rows (id BIGINT PRIMARY KEY, note TEXT NOT NULL)",
+    )
+    .await
+    .expect("legacy manifest table should be created");
+    execute(
+        &engine_a,
+        &mut session_a,
+        "INSERT INTO legacy_manifest_rows VALUES (1, 'legacy-row')",
+    )
+    .await
+    .expect("legacy manifest row should commit");
+    let database_id = engine_a
+        .catalog_snapshot()
+        .await
+        .database("NEWERDB")
+        .expect("database should exist")
+        .id;
+    engine_a
+        .checkpoint_all()
+        .await
+        .expect("legacy manifest baseline checkpoint should succeed");
+    drop(session_a);
+    drop(engine_a);
+
+    let storage_a = build_storage(&storage_config).expect("legacy storage should initialize");
+    let legacy_key = rewrite_active_manifest_without_row_bloom(&storage_a, database_id).await;
+    let legacy_bytes = storage_a
+        .read_object(&legacy_key)
+        .await
+        .expect("legacy manifest should be readable")
+        .data;
+    let legacy_envelope = decode_envelope(&legacy_bytes).expect("legacy envelope should decode");
+    let legacy_json: serde_json::Value =
+        serde_json::from_slice(&legacy_envelope.payload).expect("legacy JSON should decode");
+    let first_file = legacy_json["files"][0]
+        .as_object()
+        .expect("legacy manifest file should be an object");
+    assert!(!first_file.contains_key("bloom_filter"));
+    assert!(!first_file.contains_key("bloom_hashes"));
+
+    let storage_b = build_storage(&storage_config).expect("fresh legacy storage should open");
+    let metrics = storage_b.metrics();
+    let engine_b = Engine::recover_at(
+        storage_b,
+        "node-legacy-v1-manifest",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("fresh recovery should accept a v1 manifest without Bloom fields");
+    let baseline = metrics.snapshot();
+    let mut session_b = engine_b
+        .open_session(114, "NEWERDB", "test_user")
+        .await
+        .expect("fresh legacy manifest session should open");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT id, note FROM legacy_manifest_rows WHERE id = 1",
+            )
+            .await
+            .expect("legacy manifest point lookup should succeed"),
+        ),
+        vec![vec![
+            Value::BigInt(1),
+            Value::String("legacy-row".to_owned())
+        ]]
+    );
+    let after = metrics.snapshot();
+    assert_eq!(after.reads - baseline.reads, 1);
+    assert_eq!(after.block_cache_misses - baseline.block_cache_misses, 1);
+}
+
+#[tokio::test]
+async fn concurrent_cold_point_reads_share_one_sst_object_read() {
+    let (_temp_fs, storage_config, _database_id) = setup_large_lazy_checkpoint().await;
+    let storage = build_storage(&storage_config).expect("concurrent-read storage should open");
+    let metrics = storage.metrics();
+    let engine = Engine::recover_at(
+        storage,
+        "node-concurrent-cold-read",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("fresh recovery should load the concurrent-read table");
+    let baseline = metrics.snapshot();
+    let mut first_session = engine
+        .open_session(115, "NEWERDB", "test_user")
+        .await
+        .expect("first concurrent session should open");
+    let mut second_session = engine
+        .open_session(116, "NEWERDB", "test_user")
+        .await
+        .expect("second concurrent session should open");
+    let (first, second) = tokio::join!(
+        execute(
+            &engine,
+            &mut first_session,
+            "SELECT id FROM lazy_rows WHERE id = 1",
+        ),
+        execute(
+            &engine,
+            &mut second_session,
+            "SELECT id FROM lazy_rows WHERE id = 1",
+        )
+    );
+    assert_eq!(
+        query_rows(first.expect("first concurrent cold read should succeed")),
+        vec![vec![Value::BigInt(1)]]
+    );
+    assert_eq!(
+        query_rows(second.expect("second concurrent cold read should succeed")),
+        vec![vec![Value::BigInt(1)]]
+    );
+    let after = metrics.snapshot();
+    assert_eq!(
+        after.reads - baseline.reads,
+        1,
+        "concurrent cold misses for one SST should perform one physical object read"
+    );
+    assert_eq!(after.block_cache_misses - baseline.block_cache_misses, 1);
+    assert_eq!(after.block_cache_hits - baseline.block_cache_hits, 1);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn incremental_checkpoint_secondary_index_merges_l0_overlays_and_l1_pruning() {
     let (_temp_fs, storage_config, engine_a, database_id, table_id, index_id) =
         setup_large_index_checkpoint(true).await;
@@ -2539,6 +2984,231 @@ async fn serializable_snapshot_reads_unloaded_l1_after_incremental_checkpoint() 
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
+    let (_temp_fs, storage_config, engine_a, database_id, table_id, index_id) =
+        setup_large_index_checkpoint(true).await;
+    let initial = read_manifest(
+        &build_storage(&storage_config).expect("initial storage should reopen"),
+        database_id,
+    )
+    .await;
+    let initial_l1 = initial
+        .files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.level == 1)
+        .map(|file| file.key.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let initial_index_l1 = initial
+        .index_files
+        .iter()
+        .filter(|file| file.index_id == index_id.to_string() && file.level == 1)
+        .map(|file| file.key.clone())
+        .collect::<std::collections::HashSet<_>>();
+
+    let mut session_a = engine_a
+        .open_session(24, "NEWERDB", "test_user")
+        .await
+        .expect("automatic L0 compaction session should open");
+    for version in 1..=9 {
+        execute(
+            &engine_a,
+            &mut session_a,
+            &format!("UPDATE indexed_sst_rows SET token = 'version-{version}' WHERE id = 1"),
+        )
+        .await
+        .expect("versioned update should commit");
+        engine_a
+            .checkpoint_all()
+            .await
+            .expect("versioned update should checkpoint");
+    }
+
+    let compacted_storage =
+        build_storage(&storage_config).expect("L0-compacted storage should reopen");
+    let compacted = read_manifest(&compacted_storage, database_id).await;
+    assert_eq!(
+        compacted
+            .files
+            .iter()
+            .filter(|file| file.table_id == table_id.to_string() && file.level == 1)
+            .map(|file| file.key.clone())
+            .collect::<std::collections::HashSet<_>>(),
+        initial_l1,
+        "automatic L0 compaction must retain the stable row baseline"
+    );
+    let l0_files = compacted
+        .files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.level == 0)
+        .collect::<Vec<_>>();
+    assert!(!l0_files.is_empty());
+    assert!(
+        l0_files.len() < 8,
+        "L0 file count should fall below the trigger"
+    );
+    assert!(
+        compacted
+            .files
+            .iter()
+            .all(|file| file.table_id != table_id.to_string() || file.level <= 1),
+        "automatic L0 compaction must not rewrite the L1 baseline"
+    );
+    assert_eq!(
+        compacted
+            .index_files
+            .iter()
+            .filter(|file| file.index_id == index_id.to_string() && file.level == 1)
+            .map(|file| file.key.clone())
+            .collect::<std::collections::HashSet<_>>(),
+        initial_index_l1,
+        "automatic L0 compaction must retain the stable index baseline"
+    );
+    let index_l0_files = compacted
+        .index_files
+        .iter()
+        .filter(|file| file.index_id == index_id.to_string() && file.level == 0)
+        .collect::<Vec<_>>();
+    assert!(!index_l0_files.is_empty());
+    assert!(index_l0_files.len() < 8);
+
+    let engine_b = Engine::recover_at(
+        compacted_storage,
+        "node-b",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("fresh node should recover the L1 plus compacted L0 state");
+    let mut session_b = engine_b
+        .open_session(25, "NEWERDB", "test_user")
+        .await
+        .expect("recovered L0 compaction session should open");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT id FROM indexed_sst_rows WHERE token = 'version-9'",
+            )
+            .await
+            .expect("latest compacted index value should resolve"),
+        ),
+        vec![vec![Value::BigInt(1)]]
+    );
+    assert!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT id FROM indexed_sst_rows WHERE token = 'version-1'",
+            )
+            .await
+            .expect("stale compacted index value should resolve"),
+        )
+        .is_empty(),
+        "compacted index tombstones must prevent stale values from resurfacing"
+    );
+}
+
+#[tokio::test]
+async fn count_star_uses_persisted_row_count_without_loading_row_ssts() {
+    let (_temp_fs, storage_config, engine_a, database_id, table_id, _index_id) =
+        setup_large_index_checkpoint(true).await;
+    drop(engine_a);
+
+    let storage_b = build_storage(&storage_config).expect("node B storage should initialize");
+    let manifest = read_manifest(&storage_b, database_id).await;
+    assert_eq!(
+        manifest.table_row_counts.get(&table_id.to_string()),
+        Some(&4),
+        "checkpoint must persist the exact visible row count"
+    );
+    let metrics_b = storage_b.metrics();
+    let engine_b = Engine::recover_at(
+        storage_b,
+        "node-b",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("node B should recover the row-count manifest");
+    let mut session_b = engine_b
+        .open_session(26, "NEWERDB", "test_user")
+        .await
+        .expect("row-count session should open");
+    let before_count = metrics_b.snapshot();
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT COUNT(*) FROM indexed_sst_rows"
+            )
+            .await
+            .expect("persisted row count should answer COUNT(*)"),
+        ),
+        vec![vec![Value::BigInt(4)]]
+    );
+    let after_count = metrics_b.snapshot();
+    assert_eq!(after_count.reads, before_count.reads);
+    assert_eq!(
+        after_count.block_cache_misses,
+        before_count.block_cache_misses
+    );
+
+    execute(
+        &engine_b,
+        &mut session_b,
+        "UPDATE indexed_sst_rows SET token = 'updated' WHERE id = 1",
+    )
+    .await
+    .expect("updating an existing row should preserve the row count");
+    execute(
+        &engine_b,
+        &mut session_b,
+        "DELETE FROM indexed_sst_rows WHERE id = 3",
+    )
+    .await
+    .expect("deleting an existing row should decrement the row count");
+    execute(
+        &engine_b,
+        &mut session_b,
+        "INSERT INTO indexed_sst_rows VALUES (5, 'new', 'new row')",
+    )
+    .await
+    .expect("inserting a new row should increment the row count");
+    let before_updated_count = metrics_b.snapshot();
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine_b,
+                &mut session_b,
+                "SELECT COUNT(*) FROM indexed_sst_rows"
+            )
+            .await
+            .expect("runtime row count should include committed mutations"),
+        ),
+        vec![vec![Value::BigInt(4)]]
+    );
+    let after_updated_count = metrics_b.snapshot();
+    assert_eq!(after_updated_count.reads, before_updated_count.reads);
+    engine_b
+        .checkpoint_all()
+        .await
+        .expect("updated row count should checkpoint");
+    let updated_manifest = read_manifest(
+        &build_storage(&storage_config).expect("updated manifest storage should initialize"),
+        database_id,
+    )
+    .await;
+    assert_eq!(
+        updated_manifest.table_row_counts.get(&table_id.to_string()),
+        Some(&4)
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn compact_all_promotes_levels_and_recovers_data() {
     let (_temp_fs, storage_config, engine_a, database_id, table_id, _index_id) =
         setup_large_index_checkpoint(true).await;
@@ -2606,10 +3276,16 @@ async fn compact_all_promotes_levels_and_recovers_data() {
         assert!(index_files.iter().all(|file| file.level == expected_level));
     };
 
+    let cache_before_compaction = engine_a.sst_block_cache_usage().await;
     engine_a
         .compact_all()
         .await
         .expect("forced compaction should promote L1 and L0 into L2");
+    assert_eq!(
+        engine_a.sst_block_cache_usage().await,
+        cache_before_compaction,
+        "sequential compaction reads must not evict foreground SST cache entries"
+    );
     let mut after_compaction_storage =
         build_storage(&storage_config).expect("post-compaction storage should initialize");
     let mut after_compaction = read_manifest(&after_compaction_storage, database_id).await;
@@ -2625,6 +3301,11 @@ async fn compact_all_promotes_levels_and_recovers_data() {
         after_compaction = read_manifest(&after_compaction_storage, database_id).await;
         assert_compaction_level(&after_compaction, expected_level);
     }
+    assert_eq!(
+        engine_a.sst_block_cache_usage().await,
+        cache_before_compaction,
+        "repeated compaction must continue bypassing the foreground SST cache"
+    );
 
     let engine_b = Engine::recover_at(
         after_compaction_storage,
@@ -3193,6 +3874,450 @@ async fn fresh_recovery_secondary_index_predicates_drive_update_delete_and_check
         )
         .is_empty()
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn partial_index_only_indexes_matching_rows_and_is_recoverable() {
+    let (_temp_fs, storage_config, engine, _metrics) =
+        setup_empty_durable_engine("partial-index-recovery-test").await;
+    let mut session = engine
+        .open_session(101, "NEWERDB", "test_user")
+        .await
+        .expect("partial-index session should open");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE partial_index_rows (id BIGINT PRIMARY KEY, token TEXT NOT NULL, active BOOLEAN NOT NULL)",
+    )
+    .await
+    .expect("partial-index table should be created");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE INDEX partial_index_token ON partial_index_rows (token) WHERE active = TRUE",
+    )
+    .await
+    .expect("partial index should be created");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO partial_index_rows VALUES (1, 'hot', TRUE), (2, 'cold', FALSE), (3, 'warm', TRUE), (4, 'cold', FALSE)",
+    )
+    .await
+    .expect("partial-index seed rows should commit");
+
+    let catalog = engine.catalog_snapshot().await;
+    let database = catalog
+        .database("NEWERDB")
+        .expect("partial-index database should exist");
+    let table = &database.schemas["PUBLIC"].tables["PARTIAL_INDEX_ROWS"];
+    let index = table
+        .indexes
+        .get("PARTIAL_INDEX_TOKEN")
+        .expect("partial index should be present in the catalog");
+    assert_eq!(index.state, IndexState::Ready);
+    assert!(index.predicate.is_some());
+    let database_id = database.id;
+    let table_id = table.id;
+    let index_id = index.id.to_string();
+    drop(catalog);
+
+    let plan = query_rows(
+        execute(
+            &engine,
+            &mut session,
+            "EXPLAIN SELECT id FROM partial_index_rows WHERE token = 'hot' AND active = TRUE",
+        )
+        .await
+        .expect("partial-index EXPLAIN should succeed"),
+    );
+    let plan = match &plan[0][0] {
+        Value::String(plan) => plan,
+        other => panic!("EXPLAIN should return text, got {other:?}"),
+    };
+    assert!(
+        plan.contains("SecondaryIndexLookup(table=PARTIAL_INDEX_ROWS, index=PARTIAL_INDEX_TOKEN")
+    );
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM partial_index_rows WHERE token = 'hot' AND active = TRUE",
+            )
+            .await
+            .expect("partial-index lookup should succeed"),
+        ),
+        vec![vec![Value::BigInt(1)]]
+    );
+
+    let scan_plan = query_rows(
+        execute(
+            &engine,
+            &mut session,
+            "EXPLAIN SELECT id FROM partial_index_rows WHERE token = 'cold'",
+        )
+        .await
+        .expect("partial-index fallback EXPLAIN should succeed"),
+    );
+    let scan_plan = match &scan_plan[0][0] {
+        Value::String(plan) => plan,
+        other => panic!("EXPLAIN should return text, got {other:?}"),
+    };
+    assert!(scan_plan.contains("TableScan(tables=[PARTIAL_INDEX_ROWS:"));
+    assert!(!scan_plan.contains("SecondaryIndexLookup("));
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM partial_index_rows WHERE token = 'cold' ORDER BY id",
+            )
+            .await
+            .expect("partial-index fallback scan should succeed"),
+        ),
+        vec![vec![Value::BigInt(2)], vec![Value::BigInt(4)]]
+    );
+
+    engine
+        .checkpoint_all()
+        .await
+        .expect("partial-index checkpoint should succeed");
+    let checkpoint_storage =
+        build_storage(&storage_config).expect("partial-index checkpoint storage should open");
+    let manifest = read_manifest(&checkpoint_storage, database_id).await;
+    let index_files = manifest
+        .index_files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.index_id == index_id)
+        .collect::<Vec<_>>();
+    assert!(!index_files.is_empty());
+    assert_eq!(
+        index_files.iter().map(|file| file.entry_count).sum::<u64>(),
+        2,
+        "partial physical index must contain only TRUE-predicate rows"
+    );
+
+    drop(session);
+    drop(engine);
+    let fresh_storage =
+        build_storage(&storage_config).expect("fresh partial-index storage should open");
+    let fresh_metrics = fresh_storage.metrics();
+    let fresh = Engine::recover_at(
+        fresh_storage,
+        "node-partial-index-fresh",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("fresh recovery should load the partial index");
+    let mut fresh_session = fresh
+        .open_session(102, "NEWERDB", "test_user")
+        .await
+        .expect("fresh partial-index session should open");
+    let fresh_baseline = fresh_metrics.snapshot();
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "SELECT id FROM partial_index_rows WHERE token = 'hot' AND active = TRUE",
+            )
+            .await
+            .expect("fresh partial-index lookup should succeed"),
+        ),
+        vec![vec![Value::BigInt(1)]]
+    );
+    let fresh_after_index_lookup = fresh_metrics.snapshot();
+    assert!(
+        fresh_after_index_lookup.reads - fresh_baseline.reads >= 2,
+        "fresh physical partial-index lookup should read the index and matching row SST"
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "SELECT id, token, active FROM partial_index_rows ORDER BY id",
+            )
+            .await
+            .expect("fresh partial-index full read should succeed"),
+        ),
+        vec![
+            vec![
+                Value::BigInt(1),
+                Value::String("hot".into()),
+                Value::Boolean(true)
+            ],
+            vec![
+                Value::BigInt(2),
+                Value::String("cold".into()),
+                Value::Boolean(false)
+            ],
+            vec![
+                Value::BigInt(3),
+                Value::String("warm".into()),
+                Value::Boolean(true)
+            ],
+            vec![
+                Value::BigInt(4),
+                Value::String("cold".into()),
+                Value::Boolean(false)
+            ],
+        ]
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn unique_partial_and_expression_indexes_enforce_dml_and_recovery() {
+    let (_temp_fs, storage_config, engine, _metrics) =
+        setup_empty_durable_engine("unique-expression-index-recovery-test").await;
+    let mut session = engine
+        .open_session(103, "NEWERDB", "test_user")
+        .await
+        .expect("unique-index session should open");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE unique_partial_rows (id BIGINT PRIMARY KEY, email TEXT NOT NULL, active BOOLEAN NOT NULL)",
+    )
+    .await
+    .expect("partial unique table should be created");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE UNIQUE INDEX unique_partial_email ON unique_partial_rows (email) WHERE active = TRUE",
+    )
+    .await
+    .expect("partial unique index should be created");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO unique_partial_rows VALUES (1, 'same@example.test', TRUE), (2, 'same@example.test', FALSE)",
+    )
+    .await
+    .expect("duplicate inactive values should be allowed");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO unique_partial_rows VALUES (3, 'same@example.test', TRUE)",
+    )
+    .await
+    .expect_err("duplicate active partial-index values must fail");
+    assert_sqlstate(&error, "23505");
+    let error = execute(
+        &engine,
+        &mut session,
+        "UPDATE unique_partial_rows SET active = TRUE WHERE id = 2",
+    )
+    .await
+    .expect_err("activating a duplicate partial-index value must fail");
+    assert_sqlstate(&error, "23505");
+    execute(
+        &engine,
+        &mut session,
+        "UPDATE unique_partial_rows SET email = 'other@example.test', active = TRUE WHERE id = 2",
+    )
+    .await
+    .expect("moving the partial-index key should succeed");
+
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE unique_expression_rows (id BIGINT PRIMARY KEY, email TEXT NOT NULL)",
+    )
+    .await
+    .expect("expression unique table should be created");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE UNIQUE INDEX unique_lower_email ON unique_expression_rows (LOWER(email))",
+    )
+    .await
+    .expect("expression unique index should be created");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO unique_expression_rows VALUES (1, 'Alice'), (2, 'Bob')",
+    )
+    .await
+    .expect("expression-index seed rows should commit");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO unique_expression_rows VALUES (3, 'ALICE')",
+    )
+    .await
+    .expect_err("case-folded duplicate expression value must fail");
+    assert_sqlstate(&error, "23505");
+    let error = execute(
+        &engine,
+        &mut session,
+        "UPDATE unique_expression_rows SET email = 'ALICE' WHERE id = 2",
+    )
+    .await
+    .expect_err("UPDATE into a duplicate expression value must fail");
+    assert_sqlstate(&error, "23505");
+    execute(
+        &engine,
+        &mut session,
+        "UPDATE unique_expression_rows SET email = 'Carol' WHERE id = 2",
+    )
+    .await
+    .expect("expression-index key update should succeed");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM unique_expression_rows WHERE LOWER(email) = 'bob'",
+            )
+            .await
+            .expect("old expression key lookup should succeed"),
+        ),
+        Vec::<Row>::new()
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM unique_expression_rows WHERE LOWER(email) = 'carol'",
+            )
+            .await
+            .expect("new expression key lookup should succeed"),
+        ),
+        vec![vec![Value::BigInt(2)]]
+    );
+    engine
+        .checkpoint_all()
+        .await
+        .expect("unique-index checkpoint should succeed");
+    drop(session);
+    drop(engine);
+
+    let fresh = Engine::recover_at(
+        build_storage(&storage_config).expect("fresh unique-index storage should open"),
+        "node-unique-index-fresh",
+        BootstrapIdentity::default(),
+        Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
+    )
+    .await
+    .expect("fresh recovery should load unique indexes");
+    let mut fresh_session = fresh
+        .open_session(104, "NEWERDB", "test_user")
+        .await
+        .expect("fresh unique-index session should open");
+    let error = execute(
+        &fresh,
+        &mut fresh_session,
+        "UPDATE unique_partial_rows SET email = 'same@example.test' WHERE id = 2",
+    )
+    .await
+    .expect_err("fresh partial unique UPDATE must reject duplicate active value");
+    assert_sqlstate(&error, "23505");
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "SELECT id, email, active FROM unique_partial_rows WHERE id = 2",
+            )
+            .await
+            .expect("partial unique row should remain unchanged after rejected UPDATE"),
+        ),
+        vec![vec![
+            Value::BigInt(2),
+            Value::String("other@example.test".into()),
+            Value::Boolean(true),
+        ]]
+    );
+    let error = execute(
+        &fresh,
+        &mut fresh_session,
+        "UPDATE unique_expression_rows SET email = 'ALICE' WHERE id = 2",
+    )
+    .await
+    .expect_err("fresh expression unique UPDATE must reject duplicate folded value");
+    assert_sqlstate(&error, "23505");
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "SELECT id, email FROM unique_expression_rows WHERE id = 2",
+            )
+            .await
+            .expect("expression unique row should remain unchanged after rejected UPDATE"),
+        ),
+        vec![vec![Value::BigInt(2), Value::String("Carol".into())]]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "DELETE FROM unique_expression_rows WHERE LOWER(email) = 'carol' RETURNING id",
+            )
+            .await
+            .expect("fresh expression-index DELETE should succeed"),
+        ),
+        vec![vec![Value::BigInt(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "SELECT id, email, active FROM unique_partial_rows ORDER BY id",
+            )
+            .await
+            .expect("fresh partial unique read should succeed"),
+        ),
+        vec![
+            vec![
+                Value::BigInt(1),
+                Value::String("same@example.test".into()),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::BigInt(2),
+                Value::String("other@example.test".into()),
+                Value::Boolean(true),
+            ],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &fresh,
+                &mut fresh_session,
+                "SELECT id, email FROM unique_expression_rows ORDER BY id",
+            )
+            .await
+            .expect("fresh expression unique read should succeed"),
+        ),
+        vec![vec![Value::BigInt(1), Value::String("Alice".into())]]
+    );
+    let error = execute(
+        &fresh,
+        &mut fresh_session,
+        "INSERT INTO unique_partial_rows VALUES (3, 'same@example.test', TRUE)",
+    )
+    .await
+    .expect_err("fresh partial unique index must reject duplicate active value");
+    assert_sqlstate(&error, "23505");
+    let error = execute(
+        &fresh,
+        &mut fresh_session,
+        "INSERT INTO unique_expression_rows VALUES (3, 'ALICE')",
+    )
+    .await
+    .expect_err("fresh expression unique index must reject case-folded duplicate");
+    assert_sqlstate(&error, "23505");
 }
 
 #[tokio::test]

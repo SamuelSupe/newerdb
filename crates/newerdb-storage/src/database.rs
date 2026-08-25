@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use opendal::Operator;
+use tokio::sync::Mutex;
 
 use crate::ObjectKind;
 use crate::error::StorageError;
@@ -12,6 +15,8 @@ use crate::model::{
     WalTransaction,
 };
 use crate::storage::{Storage, VersionedObject, decode_model, encode_model, sha256_hex};
+
+const MANIFEST_ACTIVATION_CAS_RETRIES: usize = 8;
 
 /// Database head and its compare-and-swap token.
 pub type VersionedHead = VersionedObject<DatabaseHead>;
@@ -62,6 +67,12 @@ pub struct SystemRecovery {
 pub struct DatabaseStore {
     storage: Storage,
     database_id: String,
+    // Disposable optimization state: every publication still uses the cached
+    // ETag as a remote CAS token and clears the cache on any failed commit.
+    head_cache: Arc<Mutex<Option<VersionedHead>>>,
+    // A token is body-validated once, then its durable ETag is checked before
+    // each write. A renewed token must pass full body validation again.
+    validated_lease: Arc<Mutex<Option<LeaseToken>>>,
 }
 
 impl DatabaseStore {
@@ -92,6 +103,8 @@ impl DatabaseStore {
         Ok(Self {
             storage,
             database_id,
+            head_cache: Arc::new(Mutex::new(None)),
+            validated_lease: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -112,22 +125,33 @@ impl DatabaseStore {
     pub async fn create(&self, fencing_epoch: u64) -> Result<DatabaseHead, StorageError> {
         let head = DatabaseHead::new(self.database_id.clone(), fencing_epoch);
         let encoded = encode_model(ObjectKind::DatabaseHead, &head)?;
+        let mut cache = self.head_cache.lock().await;
         match self
             .storage
             .write_immutable(&database_head_key(&self.database_id), encoded)
             .await
         {
-            Ok(_) => Ok(head),
+            Ok(object) => {
+                *cache = Some(VersionedObject {
+                    value: head.clone(),
+                    etag: object.etag,
+                });
+                Ok(head)
+            }
             Err(StorageError::Conflict { .. }) => {
-                let existing = self.load_head().await?;
+                let existing = self.read_head().await?;
                 if existing.value.database_id != self.database_id {
                     return Err(StorageError::InvalidCommit(
                         "database head belongs to another database".to_string(),
                     ));
                 }
+                *cache = Some(existing.clone());
                 Ok(existing.value)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                *cache = None;
+                Err(err)
+            }
         }
     }
 
@@ -138,6 +162,19 @@ impl DatabaseStore {
 
     /// Load the authoritative database head and its ETag.
     pub async fn load_head(&self) -> Result<VersionedHead, StorageError> {
+        let mut cache = self.head_cache.lock().await;
+        let head = match self.read_head().await {
+            Ok(head) => head,
+            Err(error) => {
+                *cache = None;
+                return Err(error);
+            }
+        };
+        *cache = Some(head.clone());
+        Ok(head)
+    }
+
+    async fn read_head(&self) -> Result<VersionedHead, StorageError> {
         let path = database_head_key(&self.database_id);
         let object = self.storage.read(&path).await?;
         let head: DatabaseHead = decode_model(ObjectKind::DatabaseHead, &object.data)?;
@@ -171,11 +208,14 @@ impl DatabaseStore {
         now_ms: i64,
     ) -> Result<DatabaseHead, StorageError> {
         self.validate_lease(lease, now_ms).await?;
-        let current = self.load_head().await?;
+        let mut cache = self.head_cache.lock().await;
+        let current = self.read_head().await?;
         if current.value.fencing_epoch > lease.record.fencing_epoch {
+            *cache = Some(current);
             return Err(StorageError::Fenced);
         }
         if current.value.fencing_epoch == lease.record.fencing_epoch {
+            *cache = Some(current.clone());
             return Ok(current.value);
         }
         let next = DatabaseHead {
@@ -189,7 +229,8 @@ impl DatabaseStore {
         let expected = current.etag.ok_or_else(|| StorageError::MissingEtag {
             path: database_head_key(&self.database_id),
         })?;
-        self.storage
+        let result = self
+            .storage
             .write_if_match(
                 &database_head_key(&self.database_id),
                 &expected,
@@ -199,7 +240,18 @@ impl DatabaseStore {
             .map_err(|err| match err {
                 StorageError::Conflict { .. } => StorageError::Fenced,
                 other => other,
-            })?;
+            });
+        let object = match result {
+            Ok(object) => object,
+            Err(error) => {
+                *cache = None;
+                return Err(error);
+            }
+        };
+        *cache = Some(VersionedObject {
+            value: next.clone(),
+            etag: object.etag,
+        });
         Ok(next)
     }
 
@@ -248,7 +300,11 @@ impl DatabaseStore {
             ));
         }
         self.validate_lease(lease, now_ms).await?;
-        let head_version = self.load_head().await?;
+        let mut cache = self.head_cache.lock().await;
+        let head_version = match cache.clone() {
+            Some(head) => head,
+            None => self.read_head().await?,
+        };
         let sequence = head_version
             .value
             .sequence
@@ -261,7 +317,16 @@ impl DatabaseStore {
             head_version.value.wal.clone(),
             transactions,
         );
-        self.publish_batch_at(batch, now_ms, head_version).await
+        match self.publish_batch_at(batch, now_ms, head_version).await {
+            Ok((result, head)) => {
+                *cache = Some(head);
+                Ok(result)
+            }
+            Err(error) => {
+                *cache = None;
+                Err(error)
+            }
+        }
     }
 
     /// Commit with an explicit timestamp, useful for deterministic callers/tests.
@@ -282,8 +347,21 @@ impl DatabaseStore {
         }
         self.validate_lease(lease, now_ms).await?;
 
-        let head_version = self.load_head().await?;
-        self.publish_batch_at(batch, now_ms, head_version).await
+        let mut cache = self.head_cache.lock().await;
+        let head_version = match cache.clone() {
+            Some(head) => head,
+            None => self.read_head().await?,
+        };
+        match self.publish_batch_at(batch, now_ms, head_version).await {
+            Ok((result, head)) => {
+                *cache = Some(head);
+                Ok(result)
+            }
+            Err(error) => {
+                *cache = None;
+                Err(error)
+            }
+        }
     }
 
     async fn publish_batch_at(
@@ -291,7 +369,7 @@ impl DatabaseStore {
         batch: WalBatch,
         now_ms: i64,
         head_version: VersionedHead,
-    ) -> Result<CommitResult, StorageError> {
+    ) -> Result<(CommitResult, VersionedHead), StorageError> {
         let head = head_version.value;
         let expected_sequence = head
             .sequence
@@ -360,12 +438,18 @@ impl DatabaseStore {
             )
             .await
         {
-            Ok(_) => Ok(CommitResult {
-                head: next_head,
-                wal_key: wal_path,
-                wal_size_bytes,
-                orphaned: false,
-            }),
+            Ok(object) => Ok((
+                CommitResult {
+                    head: next_head.clone(),
+                    wal_key: wal_path,
+                    wal_size_bytes,
+                    orphaned: false,
+                },
+                VersionedObject {
+                    value: next_head,
+                    etag: object.etag,
+                },
+            )),
             Err(StorageError::Conflict { .. }) => {
                 Err(StorageError::HeadCasConflict { wal_key: wal_path })
             }
@@ -566,6 +650,19 @@ impl DatabaseStore {
         manifest: &Manifest,
         now_ms: i64,
     ) -> Result<DatabaseHead, StorageError> {
+        let manifest = self.put_manifest(manifest).await?;
+        self.activate_persisted_manifest(lease, &manifest, now_ms)
+            .await
+    }
+
+    /// Atomically activate a manifest already persisted by [`Self::put_manifest`].
+    /// A same-lease WAL commit racing the head CAS is retried while preserving its tail.
+    pub async fn activate_persisted_manifest(
+        &self,
+        lease: &LeaseToken,
+        manifest: &Manifest,
+        now_ms: i64,
+    ) -> Result<DatabaseHead, StorageError> {
         self.validate_lease(lease, now_ms).await?;
         if manifest.database_id != self.database_id
             || manifest.fencing_epoch != lease.record.fencing_epoch
@@ -574,32 +671,8 @@ impl DatabaseStore {
                 "manifest database id does not match store".to_string(),
             ));
         }
-        let version = self.load_head().await?;
-        if manifest.wal_sequence > version.value.sequence
-            || manifest.fencing_epoch > version.value.fencing_epoch
-        {
-            return Err(StorageError::InvalidCommit(
-                "manifest cannot reference a future WAL sequence".to_string(),
-            ));
-        }
         let encoded_manifest = encode_model(ObjectKind::Manifest, manifest)?;
         let manifest_path = manifest_key(&self.database_id, &manifest.manifest_id);
-        match self
-            .storage
-            .write_immutable(&manifest_path, encoded_manifest.clone())
-            .await
-        {
-            Ok(_) => {}
-            Err(StorageError::Conflict { .. }) => {
-                let existing = self.storage.read(&manifest_path).await?;
-                if existing.data != encoded_manifest {
-                    return Err(StorageError::InvalidCommit(
-                        "manifest identity already contains different bytes".to_string(),
-                    ));
-                }
-            }
-            Err(err) => return Err(err),
-        }
         let pointer = ManifestPointer {
             key: manifest_path,
             checksum: sha256_hex(&encoded_manifest),
@@ -607,29 +680,62 @@ impl DatabaseStore {
             wal_sequence: manifest.wal_sequence,
             fencing_epoch: manifest.fencing_epoch,
         };
-        let next = DatabaseHead {
-            database_id: self.database_id.clone(),
-            sequence: version.value.sequence,
-            fencing_epoch: version.value.fencing_epoch,
-            wal: version.value.wal,
-            manifest: Some(pointer),
-            updated_at_ms: now_ms,
-        };
-        let expected = version.etag.ok_or_else(|| StorageError::MissingEtag {
-            path: database_head_key(&self.database_id),
-        })?;
-        self.storage
-            .write_if_match(
-                &database_head_key(&self.database_id),
-                &expected,
-                encode_model(ObjectKind::DatabaseHead, &next)?,
-            )
-            .await
-            .map_err(|err| match err {
-                StorageError::Conflict { .. } => StorageError::Fenced,
-                other => other,
+        let mut cache = self.head_cache.lock().await;
+        for attempt in 0..MANIFEST_ACTIVATION_CAS_RETRIES {
+            let version = self.read_head().await?;
+            if manifest.wal_sequence > version.value.sequence {
+                return Err(StorageError::InvalidCommit(
+                    "manifest cannot reference a future WAL sequence".to_string(),
+                ));
+            }
+            if version.value.fencing_epoch != manifest.fencing_epoch {
+                return Err(StorageError::Fenced);
+            }
+            let next = DatabaseHead {
+                database_id: self.database_id.clone(),
+                sequence: version.value.sequence,
+                fencing_epoch: version.value.fencing_epoch,
+                wal: version.value.wal,
+                manifest: Some(pointer.clone()),
+                updated_at_ms: now_ms,
+            };
+            let expected = version.etag.ok_or_else(|| StorageError::MissingEtag {
+                path: database_head_key(&self.database_id),
             })?;
-        Ok(next)
+            match self
+                .storage
+                .write_if_match(
+                    &database_head_key(&self.database_id),
+                    &expected,
+                    encode_model(ObjectKind::DatabaseHead, &next)?,
+                )
+                .await
+            {
+                Ok(object) => {
+                    *cache = Some(VersionedObject {
+                        value: next.clone(),
+                        etag: object.etag,
+                    });
+                    return Ok(next);
+                }
+                Err(StorageError::Conflict { .. })
+                    if attempt + 1 < MANIFEST_ACTIVATION_CAS_RETRIES =>
+                {
+                    *cache = None;
+                }
+                Err(StorageError::Conflict { .. }) => {
+                    *cache = None;
+                    return Err(StorageError::InvalidCommit(
+                        "manifest activation CAS retry budget was exhausted".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    *cache = None;
+                    return Err(error);
+                }
+            }
+        }
+        unreachable!("manifest activation loop always returns")
     }
 
     /// Load an immutable manifest.
@@ -697,6 +803,25 @@ impl DatabaseStore {
     }
 
     async fn validate_lease(&self, lease: &LeaseToken, now_ms: i64) -> Result<(), StorageError> {
+        if !lease.is_valid_at(now_ms) {
+            return Err(StorageError::LeaseExpired);
+        }
+        let mut validated = self.validated_lease.lock().await;
+        if validated.as_ref() == Some(lease) {
+            if let Err(error) = self
+                .storage
+                .assert_etag(SYSTEM_LEASE_KEY, &lease.etag)
+                .await
+            {
+                *validated = None;
+                return Err(match error {
+                    StorageError::Conflict { .. } => StorageError::Fenced,
+                    other => other,
+                });
+            }
+            return Ok(());
+        }
+
         let object = self.storage.read(SYSTEM_LEASE_KEY).await?;
         let current: crate::model::LeaseRecord =
             decode_model(ObjectKind::LeaseRecord, &object.data)?;
@@ -704,11 +829,10 @@ impl DatabaseStore {
             || current.holder_id != lease.record.holder_id
             || current.fencing_epoch != lease.record.fencing_epoch
         {
+            *validated = None;
             return Err(StorageError::Fenced);
         }
-        if !lease.is_valid_at(now_ms) {
-            return Err(StorageError::LeaseExpired);
-        }
+        *validated = Some(lease.clone());
         Ok(())
     }
 }
@@ -1208,6 +1332,20 @@ mod tests {
         (db, leases)
     }
 
+    async fn independent_database_fixture() -> (DatabaseStore, DatabaseStore, LeaseStore) {
+        let op = operator();
+        let instance = InstanceStore::new(op.clone()).expect("instance store");
+        instance
+            .init(InstanceDescriptor::new("test-instance"))
+            .await
+            .expect("instance init");
+        let leases = LeaseStore::new(op.clone()).expect("lease store");
+        let first = DatabaseStore::new(op.clone(), "test-db").expect("first database store");
+        first.create(1).await.expect("database create");
+        let second = DatabaseStore::new(op, "test-db").expect("second database store");
+        (first, second, leases)
+    }
+
     fn transaction(id: &str) -> WalTransaction {
         WalTransaction {
             transaction_id: id.to_string(),
@@ -1384,6 +1522,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persisted_manifest_can_activate_after_a_newer_wal_commit() {
+        let (db, leases) = database_fixture().await;
+        let lease = leases.acquire("holder-a", 0).await.expect("acquire");
+        db.commit_at(
+            &lease,
+            WalBatch::new("test-db", lease.epoch(), 1, None, vec![transaction("tx-1")]),
+            100,
+        )
+        .await
+        .expect("checkpoint-boundary commit");
+        let base_wal = db.head().await.expect("head").wal.expect("base WAL");
+        let mut manifest = Manifest::new("test-db", "manifest-1", 1, 1, lease.epoch());
+        manifest.base_wal = Some(base_wal);
+        db.put_manifest(&manifest)
+            .await
+            .expect("persist prepared manifest");
+
+        let previous = db.head().await.expect("head").wal;
+        db.commit_at(
+            &lease,
+            WalBatch::new(
+                "test-db",
+                lease.epoch(),
+                2,
+                previous,
+                vec![transaction("tx-2")],
+            ),
+            200,
+        )
+        .await
+        .expect("concurrent tail commit");
+        let activated = db
+            .activate_persisted_manifest(&lease, &manifest, 300)
+            .await
+            .expect("activate prepared manifest without replacing the WAL tail");
+        assert_eq!(activated.sequence, 2);
+        assert_eq!(activated.wal.as_ref().map(|wal| wal.sequence), Some(2));
+        assert_eq!(
+            activated
+                .manifest
+                .as_ref()
+                .map(|pointer| pointer.wal_sequence),
+            Some(1)
+        );
+
+        let recovered = db.recover().await.expect("recover concurrent tail");
+        assert_eq!(recovered.transactions.len(), 1);
+        assert_eq!(recovered.transactions[0].transaction_id, "tx-2");
+    }
+
+    #[tokio::test]
     async fn recovery_stops_at_manifest_base_without_reading_checkpoint_wal() {
         let (db, leases) = database_fixture().await;
         let lease = leases.acquire("holder-a", 0).await.expect("acquire");
@@ -1489,7 +1678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn higher_epoch_fences_head_and_rejects_old_commit() {
+    async fn higher_epoch_fences_head_and_rejects_expired_old_commit() {
         let (db, leases) = database_fixture().await;
         let first = leases.acquire("holder-a", 0).await.expect("first lease");
         let takeover_at = crate::lease::LEASE_TTL_MS + crate::lease::CLOCK_SKEW_MS + 1;
@@ -1516,6 +1705,163 @@ mod tests {
                 takeover_at,
             )
             .await;
-        assert!(matches!(old_commit, Err(StorageError::Fenced)));
+        assert!(matches!(old_commit, Err(StorageError::LeaseExpired)));
+    }
+
+    #[tokio::test]
+    async fn cached_head_commit_skips_head_read_and_recovers_in_order() {
+        let injector = FaultInjector::default();
+        let storage = Storage::new(operator())
+            .expect("storage")
+            .with_fault_injector(injector.clone());
+        InstanceStore::from_storage(storage.clone())
+            .init(InstanceDescriptor::new("test-instance"))
+            .await
+            .expect("instance init");
+        let leases = LeaseStore::from_storage(storage.clone());
+        let db = DatabaseStore::from_storage(storage, "test-db").expect("database store");
+        db.create(1).await.expect("database create");
+        let lease = leases.acquire("holder-a", 0).await.expect("lease");
+
+        let first = db
+            .commit_at(
+                &lease,
+                WalBatch::new("test-db", lease.epoch(), 1, None, vec![transaction("tx-1")]),
+                100,
+            )
+            .await
+            .expect("first commit");
+        let second_batch = WalBatch::new(
+            "test-db",
+            lease.epoch(),
+            2,
+            first.head.wal.clone(),
+            vec![transaction("tx-2")],
+        );
+
+        // A pending head-read fault must not be consumed by the second commit:
+        // the store already has the ETag and payload from its first commit.
+        injector
+            .fail_next(FaultOperation::Read, Some(database_head_key("test-db")))
+            .await;
+        let second = db
+            .commit_at(&lease, second_batch, 200)
+            .await
+            .expect("cached head commit");
+        assert_eq!(second.head.sequence, 2);
+        assert!(matches!(
+            db.load_head().await,
+            Err(StorageError::InjectedFault { .. })
+        ));
+
+        injector.clear().await;
+        let recovered = db.recover().await.expect("recover commits");
+        assert_eq!(recovered.head.sequence, 2);
+        assert_eq!(
+            recovered
+                .transactions
+                .iter()
+                .map(|tx| tx.transaction_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tx-1", "tx-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_cached_head_cannot_confirm_after_independent_store_commit() {
+        let (stale, writer, leases) = independent_database_fixture().await;
+        let lease = leases.acquire("holder-a", 0).await.expect("lease");
+        let first = stale
+            .commit_at(
+                &lease,
+                WalBatch::new("test-db", lease.epoch(), 1, None, vec![transaction("tx-1")]),
+                100,
+            )
+            .await
+            .expect("first commit");
+        let second_batch = WalBatch::new(
+            "test-db",
+            lease.epoch(),
+            2,
+            first.head.wal.clone(),
+            vec![transaction("tx-2")],
+        );
+
+        writer
+            .commit_at(&lease, second_batch.clone(), 200)
+            .await
+            .expect("independent writer commit");
+
+        let stale_attempt = stale.commit_at(&lease, second_batch, 300).await;
+        assert!(matches!(
+            stale_attempt,
+            Err(StorageError::HeadCasConflict { .. } | StorageError::Fenced)
+        ));
+        let recovered = stale.recover().await.expect("recover authoritative head");
+        assert_eq!(recovered.head.sequence, 2);
+        assert_eq!(
+            recovered
+                .transactions
+                .iter()
+                .map(|tx| tx.transaction_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tx-1", "tx-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_lease_etag_change_fences_and_expired_token_is_rejected() {
+        let (db, leases) = database_fixture().await;
+        let lease = leases.acquire("holder-a", 0).await.expect("lease");
+        let first = db
+            .commit_at(
+                &lease,
+                WalBatch::new("test-db", lease.epoch(), 1, None, vec![transaction("tx-1")]),
+                100,
+            )
+            .await
+            .expect("first commit");
+
+        let renewed = leases.renew(&lease, 1_000).await.expect("renew lease");
+        let stale_commit = db
+            .commit_at(
+                &lease,
+                WalBatch::new(
+                    "test-db",
+                    lease.epoch(),
+                    2,
+                    first.head.wal.clone(),
+                    vec![transaction("stale")],
+                ),
+                1_000,
+            )
+            .await;
+        assert!(matches!(stale_commit, Err(StorageError::Fenced)));
+
+        let expired_at = renewed.record.expires_at_ms - crate::lease::CLOCK_SKEW_MS + 1;
+        let expired_commit = db
+            .commit_at(
+                &renewed,
+                WalBatch::new(
+                    "test-db",
+                    renewed.epoch(),
+                    2,
+                    first.head.wal,
+                    vec![transaction("expired")],
+                ),
+                expired_at,
+            )
+            .await;
+        assert!(matches!(expired_commit, Err(StorageError::LeaseExpired)));
+
+        let recovered = db.recover().await.expect("recover after rejected writes");
+        assert_eq!(
+            recovered
+                .transactions
+                .iter()
+                .map(|tx| tx.transaction_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tx-1"]
+        );
     }
 }

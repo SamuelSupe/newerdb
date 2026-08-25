@@ -23,10 +23,10 @@ The workspace has six deliberately narrow crates:
 
 No crate uses a ready-made SQL parser or database execution engine. The
 executor remains bounded and mostly in-memory, but its physical paths now
-include discrete-key hash joins, physical secondary-index lookups, and a
-64 MiB ORDER BY external merge sort. A complete cost-based optimizer and true
-batch/vectorized execution remain separate future work from the SQL syntax
-boundary.
+include discrete-key hash joins, bounded partitioned hash-join/window spill,
+physical secondary-index lookups, and a 64 MiB ORDER BY external merge sort. A
+complete cost-based optimizer and true batch/vectorized execution remain
+separate future work from the SQL syntax boundary.
 
 ## Stateless durability contract
 
@@ -134,7 +134,7 @@ safety margin 5 seconds, and maximum clock-skew allowance 5 seconds.
 The catalog uses the same protocol under `_system`. Row mutations and
 index put/delete mutations for each transaction are serialized in one
 `WalTransaction`. Each database has an `mpsc` commit coordinator with a
-250-microsecond coalescing window and a maximum batch size of 64 write
+2-millisecond coalescing window and a maximum batch size of 64 write
 transactions. It validates the queued transactions in order, including
 Serializable read ranges and final `UNIQUE`/foreign-key checks, writes one
 immutable WAL batch, and publishes it with one database-head ETag CAS.
@@ -175,7 +175,8 @@ engine falls back to the summary-based table-SST path. Snapshot/restore, GC,
 and `admin check` include the referenced physical index SSTs. Optional
 per-index/per-SST min/max and seven-hash Bloom summaries still prune stable table
 files for the fallback path. Once a table has eight L0 files, the next ordinary
-checkpoint forces a full stable rewrite; `admin compact` calls `compact_all`
+checkpoint performs incremental L0 compaction, retaining stable L1+ row/index
+files and rewriting only the L0 deltas; `admin compact` calls `compact_all`
 and promotes each table through L1/L2/L3/L4, capped at L4, before running GC.
 Manifest v1 remains compatible because the existing level field carries the
 promotion. This is deterministic leveled compaction, not a production 1 TiB
@@ -201,7 +202,7 @@ manifest boundary. Table blocks are loaded on demand:
   including an older Manifest v1, causes a conservative table-SST fallback;
 - a full scan loads the table's not-yet-loaded blocks on demand and feeds
   1,024-row execution batches; and
-- decoded row-SST blocks are held in a real 64 MiB LRU charged by decoded
+- decoded row-SST blocks are held in a real 512 MiB LRU charged by decoded
   payload bytes, with hit/miss metrics recorded for each row-SST file lookup;
   physical index SST lookups are not in this LRU.
 
@@ -239,13 +240,14 @@ checksum-mismatched system catalog SST fails closed; the engine never
 reinitializes a committed catalog. Snapshot reachability includes the system
 Manifest and `_system/sst` object, so GC preserves them while reachable.
 
-`CREATE INDEX` is a synchronous command with durable `Building` → `CatchingUp`
-→ `Ready` phases. The preload phase keeps DML writable; the final transition
-takes the writer-fair transaction barrier and revalidates uniqueness before
-publishing `Ready`. Recovery resumes either interrupted phase. A persisted
-duplicate-`UNIQUE` failure is cleaned from the catalog so the same name can be
-retried. This is an online, recoverable phase inside the command, not a
-background asynchronous task.
+A regular `CREATE INDEX` persists durable `Building` → `CatchingUp` → `Ready`
+phases synchronously. `CREATE INDEX CONCURRENTLY` keeps DML writable during
+preload; background maintenance completes its durable phases, and the final
+transition takes the writer-fair transaction barrier and revalidates uniqueness
+before publishing `Ready`. Recovery resumes either interrupted phase. A
+persisted duplicate-`UNIQUE` failure is cleaned from the catalog so the same
+name can be retried. The configured six-hour compaction schedule is part of the
+bounded background-maintenance contract.
 
 The executor uses 1,024-row batches and a 64 MiB query memory budget. General
 scan/filter/projection/result materialization, `ORDER BY`, `DISTINCT`, and
@@ -255,10 +257,11 @@ Spilled results are sent in 128-row protocol batches, and guards remove files
 on cancellation, errors, disconnect, or normal completion. Aggregation streams
 per-group states; window partition and ordering expressions are cached once per
 row. Discrete-safe hash joins materialize only their statistics-selected build
-side and stream the probe RowStore in 1,024-row batches. Oversized hash-build
-state, high-cardinality aggregate state, and window state fail with `54000`
-rather than grow without bound. This is row-batch execution, not columnar/SIMD
-vectorization.
+side and stream the probe RowStore in 1,024-row batches. When that bounded path
+would exceed its budget, partitioned hash-join and window spill paths replay
+bounded partitions and preserve outer-join/window row-order semantics. A
+skewed single partition above the 64 MiB budget fails with `54000`; this remains
+row-batch execution, not columnar/SIMD vectorization.
 
 GC runs entirely from object-store marks: mark current reachable heads and
 their WAL/manifest/SST graph, filter managed immutable objects older than the
@@ -320,9 +323,12 @@ The implemented execution boundary includes:
   `INSERT ... SELECT`, nested-loop inner/left/right/full/cross/natural/using
   joins, plus smaller-side-build, streaming-probe hash joins for
   `USING`/`NATURAL` discrete-key families. `DECIMAL`, floating-point, and JSON keys conservatively use
-  nested-loop joins. Non-correlated table and expression subqueries,
-  `UNION`/`INTERSECT`/`EXCEPT`, grouping, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/
-  `MAX`, ordering, `DISTINCT`, `LIMIT`/`OFFSET`, and supported window
+  nested-loop joins. Bounded correlated `IN`/`EXISTS`/scalar table and
+  expression subqueries and `CROSS`/`INNER`/`LEFT LATERAL` are supported;
+  `RIGHT JOIN LATERAL` and `FULL JOIN LATERAL` return `0A000`.
+  `UNION`/`INTERSECT`/`EXCEPT`, grouping, `HAVING`,
+  `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, ordering, `DISTINCT`, `LIMIT`/`OFFSET`,
+  grouped aggregation feeding top-level windows, and supported window
   functions with `ROWS` frames are implemented;
 - ANSI-shaped `MERGE` from table/`VALUES` sources, matched update/delete,
   not-matched insert, duplicate-source detection, and trigger execution;
@@ -330,8 +336,11 @@ The implemented execution boundary includes:
   binary types, date/time/timestamp/interval, UUID, JSON, casts, and JSON
   functions `JSON_EXISTS`, `JSON_VALUE`, and `JSON_QUERY`; and
 - primary/unique/not-null/default/check constraints, immediate foreign-key
-  checks plus commit-time validation, row-level triggers with `OLD`/`NEW`,
-  `WHEN`, `SET NEW`, atomic DML bodies, and recursion limit 16.
+  checks plus commit-time validation, `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`
+  actions including bounded self-reference, row- and statement-level triggers
+  with `OLD`/`NEW`, `WHEN`, `SET NEW`, atomic DML bodies, trigger-body
+  `RETURNING` discard, and recursion limit 16; transition tables are not
+  supported.
 
 `EXPLAIN` exposes the bounded physical labels `PointLookup`,
 `SecondaryIndexLookup`, `TableScan`, and `ExternalMergeSort`; these labels do
@@ -351,23 +360,26 @@ through the final WAL commit.
 
 Destructive `DROP` and table `RENAME` DDL acquire the writer-fair transaction
 gate and wait for active transactions to release it; nullable `ALTER TABLE ADD
-COLUMN` remains online. The destructive path clears dropped-table runtime and
-lazy state. `CREATE INDEX` is a synchronous command with durable online
-`Building`/`CatchingUp`/`Ready` phases: DML continues during preload, the final
-writer-fair barrier revalidates the table, and recovery resumes an interrupted
-phase. A persisted duplicate-`UNIQUE` failure is removed to allow a same-name
-retry. Transactional DDL, cross-database transactions, and arbitrary ANSI
-conformance remain explicit boundaries; this online phase is not a background
-asynchronous task.
+COLUMN` remains online. Catalog-only transactional DDL covers `CREATE TABLE`,
+`ADD COLUMN`, `CREATE VIEW`, and `CREATE TRIGGER` with rollback/commit
+visibility, stale-catalog `40001` serialization failure, and DDL/DML mixing
+`25001`. `RENAME COLUMN` updates PK/UNIQUE/FK/index/CHECK references and
+dependency views/triggers return `2BP01`; `ADD UNIQUE/CHECK/FK` and named
+foreign-key removal are supported. The destructive path clears dropped-table
+runtime and lazy state. A regular `CREATE INDEX` is synchronous;
+`CREATE INDEX CONCURRENTLY` is completed by background maintenance through durable
+`Building`/`CatchingUp`/`Ready` phases, with a configured six-hour compaction
+schedule.
 
-The other explicit boundaries are correlated/LATERAL subqueries, grouped
-aggregation combined with windows, a complete cost-based optimizer, broad
-spill, true batch/vectorized execution, and self-referential/cascading foreign
-keys. `ORDER BY` alone has a 64 MiB external merge spill with private
-`create_new`/`0600` files and cancellation/error cleanup; hash aggregation,
-window processing, and general result materialization remain in memory.
-`ADD COLUMN` accepts nullable columns or an immutable constant default; other
-unsupported ALTER forms remain rejected.
+Remaining boundaries include `DROP COLUMN`, physical-rewrite or mixed DDL/DML
+forms, DDL savepoints, and `DROP CONSTRAINT` beyond named foreign keys. Named
+windows and `RANGE`/other unexpanded window frames, a complete cost-based
+optimizer, broad random-access spill, true batch/vectorized execution, and
+skewed partitions above the 64 MiB state budget remain bounded or unsupported.
+`ORDER BY` has a 64 MiB external merge spill with private `create_new`/`0600`
+files and cancellation/error cleanup. Cross-database transactions, replication,
+multiple active writers, hot standby, distributed execution, and arbitrary
+ANSI conformance remain explicit boundaries.
 
 ## Custom TCP v1, TLS, authentication, and cancellation
 
@@ -391,7 +403,10 @@ AuthenticationOk, and Ready.
 
 The listener uses rustls directly when a certificate/key pair is configured.
 Non-loopback plaintext is rejected by default; `server.allow_insecure_remote`
-is an explicit opt-in. The v1 server has no client-certificate authentication.
+is an explicit opt-in. `security.tls_client_ca` enables mandatory client
+certificate authentication, and `security.tls_min_version` selects TLS 1.2 or
+1.3 (1.3 is the default). `server.client_read_timeout_seconds` bounds idle
+protocol reads from 1 to 86,400 seconds.
 Passwords are Argon2id hashes in the object-store catalog and are supplied via
 environment or secret injection, never TOML/logs/command arguments. Failed
 authentication uses generic output and a 250 ms delay. Five failures per
@@ -444,27 +459,35 @@ The current acceptance records are:
 | Basic and physical-index S3/MinIO handoff | **verified** in [`minio-single-active.md`](../.workflow/newerdb-single-node/results/minio-single-active.md): early B rejection, A deletion, empty-local B recovery, continued write, physical-index `EXPLAIN`/equality `SELECT`, post-expiry compact system/database Manifest+SST objects, indexed `UPDATE`/`DELETE`/`INSERT`, no old-key/deleted-row resurrection, `admin check`, runtime probe, and cleanup. |
 | Checkpoint/compact | **verified for the implemented path** in [`minio-compact.md`](../.workflow/newerdb-single-node/results/minio-compact.md): active lease fails closed, post-expiry manifest/SST and fresh recovery pass. Focused OrbStack recovery covers L1-L4 promotion; the recorded MinIO run predates that promotion test. |
 | Snapshot retention and empty-prefix restore | **verified for the focused real-MinIO path** in [`minio-snapshot-restore.md`](../.workflow/newerdb-single-node/results/minio-snapshot-restore.md): two markers were created, count/age prune retained one and deleted one, a fresh read-only-rootfs target recovered and continued writing, the source remained isolated, both admin checks passed, and cleanup left no named resources. This is not the 1 TiB/60-second gate. |
-| LSM, physical index, spill, and system-catalog recovery | **verified by the full isolated OrbStack workspace gate**: 188 passed, 0 failed, 1 ignored, with strict all-target Clippy and rustfmt. The focused breakdown is `durable_recovery` 29, `storage` 15, `engine_behavior` 73, five ORDER BY spill helper tests, two DISTINCT spill tests, three set-operation spill/streaming tests, three streaming hash-probe tests, and the row-store spill/cleanup regression. It covers L1-L4 plus L0 row and index SSTs, tombstones, physical index lookup/read-sequence behavior, resumable online-index states, system-catalog `_system/sst`, fail-closed corruption, snapshot/GC reachability, bounded query execution, and spill cleanup. These are not scale/partition/soak evidence. |
+| LSM, physical index, spill, and system-catalog recovery | **verified by the current isolated OrbStack `rust:1.97.1-bookworm` workspace gate**: **215 passed, 0 failed, 1 ignored**, with strict all-target Clippy and rustfmt. The focused breakdown includes `durable_recovery` 34, `storage` 17, `engine_behavior` 87, and the H-012 partitioned JOIN/window, RowStore replay, and independent-memory-backend regressions. It covers L1-L4 plus L0 row and index SSTs, tombstones, physical index lookup/read-sequence behavior, resumable online-index states, system-catalog `_system/sst`, fail-closed corruption, snapshot/GC reachability, bounded query execution, and spill cleanup. These are not scale/partition/soak evidence. |
 | MinIO storage-network partition and stale holder | **verified** in [`minio-network-partition.md`](../.workflow/newerdb-single-node/results/minio-network-partition.md): A became fenced with `/readyz` 503 and `57P03` writes, B alone acquired epoch 2 after the lease/skew wait, A remained fenced after reconnect, head ETag CAS changed, and cleanup passed. Broader WAN/provider matrices remain open. |
 | WAL/head/lease/manifest/GC cut points | **verified deterministically** in [`fault-injection.md`](../.workflow/newerdb-single-node/results/fault-injection.md); the separate MinIO run covers one real Docker storage-network partition model, while broader provider/WAN packet-loss matrices remain open. |
-| TLS/authentication | **verified for the recorded matrix** in [`security-runtime.md`](../.workflow/newerdb-single-node/results/security-runtime.md): generic auth errors, invalid/oversized/partial frames, independent Cancel, limiter block, and 65-second expiry/unblock pass. mTLS and an explicit cipher/version matrix remain open. |
+| TLS/authentication | **verified for the recorded runtime matrix** in [`p1-security.md`](../.workflow/newerdb-single-node/results/p1-security.md): a valid client certificate, no certificate, wrong CA, TLS 1.2 rejection under a TLS 1.3 minimum, idle and partial-read reaping, reconnect, and the 257th prepared statement rejection (`54000`) pass. The broader cipher/provider and long-stability matrix remains pending; the earlier [`security-runtime.md`](../.workflow/newerdb-single-node/results/security-runtime.md) record still covers generic auth errors, malformed frames, Cancel, limiter block, and 65-second expiry/unblock. |
 | Connection capacity smoke | **verified for the focused path** in [`minio-saturation-smoke.md`](../.workflow/newerdb-single-node/results/minio-saturation-smoke.md): 100k rows, 256 authenticated sessions, 64 active workers, 60 seconds, connection 257 rejected, 6,632 operations with zero unrecovered/protocol errors, gauge release to zero, reconnect and cleanup pass. This is not the 10M x 3 x 600s gate. |
-| OLTP | **verified as smoke only** in [`oltp-smoke.md`](../.workflow/newerdb-single-node/results/oltp-smoke.md); object operation/byte counters moved, while cache counters stayed zero because no checkpoint ran; formal 10M/256/64/three-round and 1 TiB gates remain open. |
-| Group commit and fresh-node continuation | **verified for the focused path** in [`group-commit-minio.md`](../.workflow/newerdb-single-node/results/group-commit-minio.md): 64 transactions, 6 WAL batches, maximum batch 25, 4 object operations per batch, and fresh B recovery/continued write. The formal 10M-row baseline remains open. |
-| Parser/protocol fuzz | **verified for the selected gate**: the retained SQL stack-overflow artifact returns normally, and a fresh empty-corpus 60-second SQL `cargo-fuzz` run completed 2,333,412 executions without crash, timeout, or OOM. Protocol fuzz remains the bounded 128-input regression. |
+| OLTP | **formal capacity/stability PASS** in [`minio-oltp-formal-l0-compaction-r3.md`](../.workflow/newerdb-single-node/results/minio-oltp-formal-l0-compaction-r3.md): 10M rows, 256 held connections, 64 active workers, and three 600-second rounds; median 400.508 TPS, median p95 256.8 ms, zero unrecovered/protocol errors, and 38-second same-dataset node-B recovery. This is not a customer latency SLO and does not close the 1 TiB gate. |
+| Group commit and fresh-node continuation | **verified** in [`group-commit-minio.md`](../.workflow/newerdb-single-node/results/group-commit-minio.md): 64 transactions, 6 WAL batches, maximum batch 25, 4 object operations per batch, and fresh B recovery/continued write. |
+| Parser/protocol fuzz | **verified for the selected gates** in [`fuzz.md`](../.workflow/newerdb-single-node/results/fuzz.md): the retained SQL stack-overflow artifact returns normally; the fresh empty-corpus 60-second SQL run completed 2,333,412 executions; and `protocol_frame` completed 60 seconds with 4,550,860 executions, with no panic, timeout, OOM, or crash artifact. Broader protocol/security fuzz and long-duration soak remain pending. |
 | Full product | **partial / in_progress**; see [`final-report.md`](../.workflow/newerdb-single-node/final-report.md). |
 
-The major remaining implementation gaps are production-scale compaction proof
-and scheduling, columnar/SIMD vectorization, a more complete cost-based
-optimizer, disk-partitioned join/window state beyond the current bounded
-row-batch/general-result/set-operation spill path, and correlated/LATERAL
-subqueries.
-Physical secondary-index
-SSTs, non-unique `READY` equality `UPDATE`/`DELETE` paths, and resumable online
-index phases are implemented within the documented boundary; the online build
-is synchronous-command work, not a background asynchronous service. The formal
-scale/fault/security matrix remains open; the real MinIO partition is not a
-complete WAN/provider consistency matrix.
+The major remaining evidence gaps are the real 1 TiB dataset and <=60-second
+takeover, long-stability/soak, broader S3 provider/WAN/multi-fault matrices,
+and a customer-approved latency SLO. Columnar/SIMD vectorization, a complete
+cost-based optimizer, and random-access state beyond 64 MiB remain incomplete;
+a skewed partition above that budget fails closed with SQLSTATE `54000`.
+Unsupported SQL/DDL boundaries include `DROP COLUMN`, physical-rewrite or
+mixed DDL/DML forms, DDL savepoints, and `DROP CONSTRAINT` beyond named foreign
+keys; named windows and `RANGE` frames remain unexpanded.
+Physical secondary-index SSTs, non-unique `READY` equality
+`UPDATE`/`DELETE` paths, durable partial/expression unique indexes, bounded
+correlated/LATERAL, grouped/top-level windows, FK actions/self-reference,
+statement triggers without transition tables, catalog-only transactional DDL,
+background index completion, and six-hour compaction scheduling are implemented
+within the documented boundary. The formal scale/fault/security matrix remains open; the
+real MinIO partition is not a complete WAN/provider consistency matrix.
 NewerDB still provides one active
 writer only; it does not provide replication, hot standby, distributed
 execution, or no-wait failover.
+
+For the supported container/Kubernetes shape and operator procedures, see
+[`docs/operations.md`](operations.md). That runbook explicitly leaves RPO/RTO
+uncommitted and treats the 1 TiB/60-second recovery gate as pending.

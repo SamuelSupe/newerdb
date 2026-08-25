@@ -1,0 +1,54 @@
+{
+  "title": "H-014 NewerDB tail-latency optimization",
+  "slug": "newerdb-tail-latency-h014",
+  "workflow": "newerdb-tail-latency-h014",
+  "status": "in_progress",
+  "approval": "not_required",
+  "goal": "Reduce formal OLTP median p95 latency without more than a 5% median TPS regression, while preserving zero unrecovered/protocol errors and the 256-connection boundary.",
+  "baseline": {
+    "workload": "10M rows x 256 connections x 64 active workers x 3 x 600s",
+    "median_tps": 400.508,
+    "median_p95_ms": 256.8,
+    "unrecovered_or_protocol_errors": 0,
+    "held_connections": 256
+  },
+  "qualification_gate": {
+    "status": "pass",
+    "result": "results/short-qualification-r3.md",
+    "paired_control_required": true,
+    "directional_p95_improvement_required": true,
+    "max_tps_regression_percent": 5,
+    "unrecovered_or_protocol_errors": 0,
+    "held_connections": 256,
+    "connection_257": "rejected",
+    "formal_run_authorized_only_after_pass": true
+  },
+  "formal_gate": {
+    "status": "not_accepted",
+    "result": "results/formal-r2.md",
+    "failure_phase": "baseline-workload",
+    "min_median_p95_reduction_percent": 20,
+    "max_median_p95_ms": 205.44,
+    "max_median_tps_regression_percent": 5,
+    "min_median_tps": 380.483,
+    "unrecovered_or_protocol_errors": 0,
+    "held_connections": 256,
+    "connection_257": "rejected"
+  },
+  "analysis_order": [
+    "commit path",
+    "object-store path",
+    "query hot path"
+  ],
+  "packets": {
+    "WP-001": "in_progress"
+  },
+  "verification": {
+    "short_qualification": "pass",
+    "short_qualification_evidence": "results/short-qualification-r3.md",
+    "formal_long_test": "not_accepted",
+    "formal_evidence": "results/formal-r2.md",
+    "optimization_claim": false,
+    "orbstack_unified_run": "formal-r2_attempted_not_accepted"
+  }
+}

@@ -6,9 +6,9 @@ use rust_decimal::Decimal;
 
 use crate::{DataType, EngineError, EngineResult, Value, value::fit_decimal};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct EvalContext<'a> {
-    values: HashMap<String, Option<&'a Value>>,
+    values: HashMap<String, Option<Value>>,
     computed: HashMap<String, Value>,
     parameters: &'a [Value],
 }
@@ -32,24 +32,41 @@ impl<'a> EvalContext<'a> {
         self.computed.insert(computed_key(expression), value);
     }
 
-    pub fn bind(&mut self, name: impl Into<String>, value: &'a Value) {
+    pub fn bind(&mut self, name: impl Into<String>, value: &Value) {
         let name = name.into().to_uppercase();
         self.values
             .entry(name)
             .and_modify(|slot| *slot = None)
-            .or_insert(Some(value));
+            .or_insert_with(|| Some(value.clone()));
     }
 
-    pub fn bind_qualified(&mut self, qualifier: &str, name: &str, value: &'a Value) {
+    pub fn bind_qualified(&mut self, qualifier: &str, name: &str, value: &Value) {
         self.bind(name, value);
         self.bind_qualified_only(qualifier, name, value);
     }
 
-    pub fn bind_qualified_only(&mut self, qualifier: &str, name: &str, value: &'a Value) {
+    pub fn bind_qualified_only(&mut self, qualifier: &str, name: &str, value: &Value) {
         self.values.insert(
             format!("{}.{}", qualifier.to_uppercase(), name.to_uppercase()),
-            Some(value),
+            Some(value.clone()),
         );
+    }
+
+    pub fn inherit_bindings(&mut self, outer: &Self) {
+        for (name, value) in &outer.values {
+            self.values
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+
+    #[must_use]
+    pub fn outer_scope(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+            computed: HashMap::new(),
+            parameters: self.parameters,
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -209,7 +226,7 @@ impl<'a> EvalContext<'a> {
 
     fn lookup(&self, name: &str) -> EngineResult<Value> {
         match self.values.get(&name.to_uppercase()) {
-            Some(Some(value)) => Ok((*value).clone()),
+            Some(Some(value)) => Ok(value.clone()),
             Some(None) => Err(EngineError::new(
                 "42702",
                 format!("column reference {name} is ambiguous"),

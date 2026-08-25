@@ -309,6 +309,13 @@ pub struct ManifestFile {
     pub min_key: Option<Vec<u8>>,
     /// Inclusive upper key, if known.
     pub max_key: Option<Vec<u8>>,
+    /// Bloom filter over logical row keys. Older v1 manifests omit it and
+    /// conservatively fall back to the key range.
+    #[serde(default)]
+    pub bloom_filter: Vec<u8>,
+    /// Number of Bloom hashes used by [`ManifestFile::bloom_filter`].
+    #[serde(default)]
+    pub bloom_hashes: u8,
     /// Number of row entries, including tombstones in incremental SSTs.
     pub row_count: u64,
     /// Stored file size.
@@ -391,6 +398,10 @@ pub struct Manifest {
     /// SST path used by earlier v1 manifests.
     #[serde(default)]
     pub index_files: Vec<ManifestIndexFile>,
+    /// Exact visible row counts at `wal_sequence`, keyed by logical table id.
+    /// Older manifests omit this map and require a row scan for `COUNT(*)`.
+    #[serde(default)]
+    pub table_row_counts: std::collections::BTreeMap<String, u64>,
     /// Creation timestamp.
     pub created_at_ms: i64,
 }
@@ -415,6 +426,7 @@ impl Manifest {
             files: Vec::new(),
             index_summaries: Vec::new(),
             index_files: Vec::new(),
+            table_row_counts: std::collections::BTreeMap::new(),
             created_at_ms: crate::storage::unix_time_ms(),
         }
     }

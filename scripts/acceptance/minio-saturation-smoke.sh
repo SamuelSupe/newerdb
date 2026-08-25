@@ -17,34 +17,63 @@ MC_IMAGE="${NEWERDB_ACCEPTANCE_MC_IMAGE:-minio/mc:RELEASE.2025-08-13T08-35-41Z}"
 MINIO_IMAGE="${NEWERDB_ACCEPTANCE_MINIO_IMAGE:-minio/minio:RELEASE.2025-07-23T15-54-02Z}"
 
 RUN_ID="${NEWERDB_SATURATION_RUN_ID:-$(date +%s)-$$}"
-ROWS="${NEWERDB_SATURATION_ROWS:-100000}"
+PROFILE="${NEWERDB_SATURATION_PROFILE:-smoke}"
+if [[ "$PROFILE" == "formal" ]]; then
+    DEFAULT_ROWS=10000000
+    DEFAULT_ROUNDS=3
+    DEFAULT_DURATION_SECS=600
+else
+    DEFAULT_ROWS=100000
+    DEFAULT_ROUNDS=1
+    DEFAULT_DURATION_SECS=60
+fi
+ROWS="${NEWERDB_SATURATION_ROWS:-$DEFAULT_ROWS}"
 CONNECTIONS="${NEWERDB_SATURATION_CONNECTIONS:-256}"
 ACTIVE_CONNECTIONS="${NEWERDB_SATURATION_ACTIVE_CONNECTIONS:-64}"
-ROUNDS="${NEWERDB_SATURATION_ROUNDS:-1}"
-DURATION_SECS="${NEWERDB_SATURATION_DURATION_SECS:-60}"
+ROUNDS="${NEWERDB_SATURATION_ROUNDS:-$DEFAULT_ROUNDS}"
+DURATION_SECS="${NEWERDB_SATURATION_DURATION_SECS:-$DEFAULT_DURATION_SECS}"
 BATCH_ROWS="${NEWERDB_SATURATION_BATCH_ROWS:-1000}"
 RESULTS="${NEWERDB_SATURATION_RESULTS:-}"
 ARTIFACT_DIR="${NEWERDB_SATURATION_ARTIFACT_DIR:-}"
 CARGO_HOME_DIR="${NEWERDB_SATURATION_CARGO_HOME:-}"
+BUILD_TARGET_DIR="${NEWERDB_SATURATION_BUILD_TARGET:-}"
+SYNTAX_ONLY=0
 
 usage() {
     cat <<'EOF'
 Usage: scripts/acceptance/minio-saturation-smoke.sh [options]
 
-Runs the release-profile 100,000-row, 256-connection, 64-active MinIO smoke.
+Runs the release-profile MinIO connection-saturation and OLTP gate.
 
 Options:
+  --formal           Run exactly 10M rows, 256 connections, 64 active workers,
+                     three 600-second rounds, and enforce the 15% stability gate.
+  --syntax-only      Validate the script without starting Docker resources.
   --duration-secs N   Override the active workload duration.
   --run-id ID         Override the unique Docker/resource suffix.
   --results PATH      Write the Markdown result to PATH.
   --artifact-dir PATH Write raw JSON, metrics, logs, and cleanup evidence to PATH.
   --cargo-home PATH   Reuse a writable Cargo dependency cache.
+  --build-target PATH Reuse a writable Linux Cargo target directory.
   -h, --help          Show this help.
 EOF
 }
 
 while (($# > 0)); do
     case "$1" in
+        --formal)
+            PROFILE=formal
+            ROWS="${NEWERDB_SATURATION_ROWS:-10000000}"
+            CONNECTIONS="${NEWERDB_SATURATION_CONNECTIONS:-256}"
+            ACTIVE_CONNECTIONS="${NEWERDB_SATURATION_ACTIVE_CONNECTIONS:-64}"
+            ROUNDS="${NEWERDB_SATURATION_ROUNDS:-3}"
+            DURATION_SECS="${NEWERDB_SATURATION_DURATION_SECS:-600}"
+            shift
+            ;;
+        --syntax-only)
+            SYNTAX_ONLY=1
+            shift
+            ;;
         --duration-secs)
             [[ $# -ge 2 ]] || { printf '%s\n' '--duration-secs requires a value' >&2; exit 1; }
             DURATION_SECS="$2"
@@ -70,6 +99,11 @@ while (($# > 0)); do
             CARGO_HOME_DIR="$2"
             shift 2
             ;;
+        --build-target)
+            [[ $# -ge 2 ]] || { printf '%s\n' '--build-target requires a value' >&2; exit 1; }
+            BUILD_TARGET_DIR="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -81,6 +115,12 @@ while (($# > 0)); do
             ;;
     esac
 done
+
+if ((SYNTAX_ONLY)); then
+    bash -n "${BASH_SOURCE[0]}"
+    printf '[minio-saturation] shell syntax is valid\n'
+    exit 0
+fi
 
 NETWORK="newerdb-saturation-${RUN_ID}"
 MINIO_NAME="newerdb-saturation-minio-${RUN_ID}"
@@ -99,20 +139,42 @@ MINIO_USER="${NEWERDB_SATURATION_MINIO_USER:-n$(openssl rand -hex 8)}"
 MINIO_PASSWORD="${NEWERDB_SATURATION_MINIO_PASSWORD:-p$(openssl rand -hex 24)}"
 BOOTSTRAP_USER="${NEWERDB_SATURATION_USER:-ADMIN}"
 BOOTSTRAP_PASSWORD="${NEWERDB_SATURATION_PASSWORD:-p$(openssl rand -hex 24)}"
+CLIENT_READ_TIMEOUT_SECONDS="${NEWERDB_SATURATION_CLIENT_READ_TIMEOUT_SECS:-3600}"
 
 TABLE_SUFFIX="${RUN_ID//[^a-zA-Z0-9_]/_}"
 TABLE="${NEWERDB_SATURATION_TABLE:-__NEWERDB_SATURATION_${TABLE_SUFFIX}}"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/newerdb-saturation.XXXXXX")"
-BUILD_TARGET="$TMP_ROOT/target"
+if [[ -n "$BUILD_TARGET_DIR" ]]; then
+    if [[ "$BUILD_TARGET_DIR" != /* ]]; then
+        BUILD_TARGET_DIR="$REPO_ROOT/$BUILD_TARGET_DIR"
+    fi
+    BUILD_TARGET="$BUILD_TARGET_DIR"
+else
+    BUILD_TARGET="$TMP_ROOT/target"
+fi
 CONFIG="$TMP_ROOT/node.toml"
-RESULTS="${RESULTS:-$REPO_ROOT/.workflow/newerdb-single-node/results/minio-saturation-smoke.md}"
-ARTIFACT_DIR="${ARTIFACT_DIR:-$REPO_ROOT/target/minio-saturation-smoke-$RUN_ID}"
+if [[ "$PROFILE" == "formal" ]]; then
+    RESULTS="${RESULTS:-$REPO_ROOT/.workflow/newerdb-single-node/results/minio-oltp-formal.md}"
+    ARTIFACT_DIR="${ARTIFACT_DIR:-$REPO_ROOT/target/minio-oltp-formal-$RUN_ID}"
+else
+    RESULTS="${RESULTS:-$REPO_ROOT/.workflow/newerdb-single-node/results/minio-saturation-smoke.md}"
+    ARTIFACT_DIR="${ARTIFACT_DIR:-$REPO_ROOT/target/minio-saturation-smoke-$RUN_ID}"
+fi
+if [[ "$RESULTS" != /* ]]; then
+    RESULTS="$REPO_ROOT/$RESULTS"
+fi
+if [[ "$ARTIFACT_DIR" != /* ]]; then
+    ARTIFACT_DIR="$REPO_ROOT/$ARTIFACT_DIR"
+fi
 BUILD_LOG="$ARTIFACT_DIR/build.log"
 DAEMON_LOG="$ARTIFACT_DIR/daemon.log"
 BASELINE_LOG="$ARTIFACT_DIR/oltp-baseline.log"
 EXTRA_LOG="$ARTIFACT_DIR/connection-257.log"
 RECONNECT_LOG="$ARTIFACT_DIR/reconnect.log"
+DAEMON_A_LOG="$ARTIFACT_DIR/daemon-a.log"
+TAKEOVER_LOG="$ARTIFACT_DIR/takeover.log"
+RESOURCE_SAMPLER_ERRORS="$ARTIFACT_DIR/resource-sampler-errors.log"
 mkdir -p "$BUILD_TARGET" "$ARTIFACT_DIR" "$(dirname "$RESULTS")"
 
 CARGO_HOME_MOUNT=()
@@ -123,7 +185,7 @@ if [[ -n "$CARGO_HOME_DIR" ]]; then
     CARGO_HOME_ENV=(-e CARGO_HOME=/cargo-home)
 fi
 
-BASELINE_PID=""
+SAMPLER_PID=""
 CURRENT_PHASE="initialization"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -151,10 +213,10 @@ cleanup() {
     local status=$?
     set +e
 
-    if [[ -n "$BASELINE_PID" ]]; then
-        kill "$BASELINE_PID" >/dev/null 2>&1 || true
-        wait "$BASELINE_PID" >/dev/null 2>&1 || true
-        BASELINE_PID=""
+    if [[ -n "$SAMPLER_PID" ]]; then
+        kill "$SAMPLER_PID" >/dev/null 2>&1 || true
+        wait "$SAMPLER_PID" >/dev/null 2>&1 || true
+        SAMPLER_PID=""
     fi
 
     if [[ "$status" -ne 0 ]]; then
@@ -163,7 +225,7 @@ cleanup() {
         report "- Finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         report "- Failure phase: $CURRENT_PHASE"
         report "- Exit status: $status"
-        report "- The 256-connection/64-active smoke did not complete all assertions."
+        report "- The $PROFILE 256-connection/64-active gate did not complete all assertions."
         report ""
         report "### Failure diagnostics"
         report ""
@@ -174,7 +236,7 @@ cleanup() {
             report ""
             report "### Baseline summary"
             report '```json'
-            jq '.rounds[0] | {operations, errors, unrecovered_errors, conflict_retries, protocol_errors, sqlstate_errors, rollback_sqlstate_errors, metrics: {query_errors_total: .metrics.query_errors_total, commits_total: .metrics.commits_total}}' \
+            jq '.rounds | map({round, operations, errors, unrecovered_errors, conflict_retries, protocol_errors, sqlstate_errors, rollback_sqlstate_errors, metrics: {query_errors_total: .metrics.query_errors_total, commits_total: .metrics.commits_total}})' \
                 "$ARTIFACT_DIR/oltp-baseline.json" | sanitize >>"$RESULTS"
             report '```'
         fi
@@ -193,6 +255,7 @@ cleanup() {
         fi
     fi
 
+    docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
     docker logs "$NODE_NAME" >"$DAEMON_LOG" 2>&1 || true
     docker rm -f "$BASELINE_NAME" "$NODE_NAME" "$MINIO_NAME" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
@@ -217,45 +280,68 @@ stop_on_signal() {
 }
 trap stop_on_signal INT TERM
 
-usage() {
-    cat <<'EOF'
-Usage: scripts/acceptance/minio-saturation-smoke.sh [--syntax-only]
-
-Starts a disposable MinIO and a read-only newerdbd in OrbStack, runs the
-ignored newerdbd OLTP baseline with 100,000 rows, 256 authenticated sessions,
-64 active workers, one 60-second round, and verifies that a 257th connection
-is rejected while the 256 sessions are held.  After release it verifies that
-a fresh authenticated connection succeeds.
-
-Environment overrides are available for images, ports, object-store names,
-workload sizes, and NEWERDB_SATURATION_ARTIFACT_DIR.  Generated credentials
-are injected only into containers and are never written to the result file.
-EOF
-}
-
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    usage
-    exit 0
-fi
-if [[ "${1:-}" == "--syntax-only" ]]; then
-    [[ "$#" -eq 1 ]] || die "--syntax-only does not accept other arguments"
-    bash -n "${BASH_SOURCE[0]}"
-    log "shell syntax is valid"
-    exit 0
-fi
-[[ "$#" -eq 0 ]] || die "unknown argument: $1"
-
 require_commands() {
     command -v docker >/dev/null 2>&1 || die "docker is required (OrbStack Docker context expected)"
     command -v curl >/dev/null 2>&1 || die "curl is required for readiness checks"
     command -v openssl >/dev/null 2>&1 || die "openssl is required for per-run credentials"
     command -v jq >/dev/null 2>&1 || die "jq is required for the machine-readable baseline summary"
     docker info >/dev/null 2>&1 || die "Docker daemon is not reachable; start OrbStack first"
+    [[ "$PROFILE" == "smoke" || "$PROFILE" == "formal" ]] || die "profile must be smoke or formal"
     [[ "$ROWS" =~ ^[0-9]+$ && "$ROWS" -gt 0 ]] || die "rows must be a positive integer"
-    [[ "$CONNECTIONS" == 256 ]] || die "saturation smoke requires exactly 256 connections"
-    [[ "$ACTIVE_CONNECTIONS" == 64 ]] || die "saturation smoke requires exactly 64 active workers"
-    [[ "$ROUNDS" == 1 ]] || die "saturation smoke requires exactly one round"
+    [[ "$CONNECTIONS" == 256 ]] || die "$PROFILE gate requires exactly 256 connections"
+    [[ "$ACTIVE_CONNECTIONS" == 64 ]] || die "$PROFILE gate requires exactly 64 active workers"
     [[ "$DURATION_SECS" =~ ^[0-9]+$ && "$DURATION_SECS" -gt 0 ]] || die "duration must be a positive integer"
+    if [[ "$PROFILE" == "formal" ]]; then
+        [[ "$ROWS" == 10000000 ]] || die "formal gate requires exactly 10,000,000 rows"
+        [[ "$ROUNDS" == 3 ]] || die "formal gate requires exactly three rounds"
+        [[ "$DURATION_SECS" == 600 ]] || die "formal gate requires exactly 600 seconds per round"
+    else
+        [[ "$ROUNDS" == 1 ]] || die "smoke gate requires exactly one round"
+    fi
+
+    local minimum_free_gib docker_memory docker_cpus available_kib required_kib
+    if [[ "$PROFILE" == "formal" ]]; then
+        minimum_free_gib="${NEWERDB_SATURATION_MIN_FREE_GIB:-100}"
+    else
+        minimum_free_gib="${NEWERDB_SATURATION_MIN_FREE_GIB:-5}"
+    fi
+    [[ "$minimum_free_gib" =~ ^[0-9]+$ && "$minimum_free_gib" -gt 0 ]] \
+        || die "minimum free GiB must be a positive integer"
+    available_kib="$(df -Pk "$REPO_ROOT" | awk 'NR == 2 { print $4 }')"
+    required_kib=$((minimum_free_gib * 1024 * 1024))
+    (( available_kib >= required_kib )) \
+        || die "preflight requires ${minimum_free_gib} GiB free; only $((available_kib / 1024 / 1024)) GiB is available"
+    docker_memory="$(docker info --format '{{.MemTotal}}')"
+    docker_cpus="$(docker info --format '{{.NCPU}}')"
+    if [[ "$PROFILE" == "formal" ]]; then
+        (( docker_memory >= 12 * 1024 * 1024 * 1024 )) \
+            || die "formal gate requires at least 12 GiB of OrbStack memory"
+        (( docker_cpus >= 8 )) || die "formal gate requires at least 8 OrbStack CPUs"
+    fi
+    [[ "$CLIENT_READ_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] \
+        && (( CLIENT_READ_TIMEOUT_SECONDS >= 1 && CLIENT_READ_TIMEOUT_SECONDS <= 86400 )) \
+        || die "client read timeout must be between 1 and 86400 seconds"
+}
+
+sample_resources() {
+    local output="$ARTIFACT_DIR/resource-samples.tsv"
+    printf 'timestamp_epoch\tnode_rss_kib\tminio_rss_kib\tdocker_stats\n' >"$output"
+    : >"$RESOURCE_SAMPLER_ERRORS"
+    while true; do
+        local timestamp node_rss minio_rss stats state
+        state="$(docker inspect -f '{{.State.Running}}' "$NODE_NAME" 2>/dev/null || true)"
+        [[ "$state" == "true" ]] || return 0
+        timestamp="$(date +%s)"
+        node_rss="$(docker exec "$NODE_NAME" cat /proc/1/status 2>>"$RESOURCE_SAMPLER_ERRORS" \
+            | awk '$1 == "VmRSS:" && $2 ~ /^[0-9]+$/ { print $2; found = 1; exit } END { if (!found) exit 1 }' \
+            || true)"
+        minio_rss="$(docker exec "$MINIO_NAME" cat /proc/1/status 2>>"$RESOURCE_SAMPLER_ERRORS" \
+            | awk '$1 == "VmRSS:" && $2 ~ /^[0-9]+$/ { print $2; found = 1; exit } END { if (!found) exit 1 }' \
+            || true)"
+        stats="$(docker stats --no-stream --format '{{.Name}}={{.CPUPerc}},{{.MemUsage}},{{.MemPerc}}' "$NODE_NAME" "$MINIO_NAME" 2>/dev/null | paste -sd ';' -)"
+        printf '%s\t%s\t%s\t%s\n' "$timestamp" "${node_rss:-0}" "${minio_rss:-0}" "$stats" >>"$output"
+        sleep 10
+    done
 }
 
 write_config() {
@@ -265,6 +351,7 @@ write_config() {
         'metrics_listen = "0.0.0.0:7433"' \
         'allow_insecure_remote = true' \
         'max_connections = 256' \
+        "client_read_timeout_seconds = $CLIENT_READ_TIMEOUT_SECONDS" \
         '' \
         '[storage]' \
         'backend = "s3"' \
@@ -329,6 +416,26 @@ wait_ready() {
     die "newerdbd did not become ready on metrics port $METRICS_PORT"
 }
 
+start_node() {
+    local node_id="$1"
+    docker run -d --name "$NODE_NAME" --network "$NETWORK" --network-alias newerdb \
+        -p "${SQL_PORT}:7432" -p "${METRICS_PORT}:7433" \
+        --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+        --tmpfs /var/lib/newerdb:rw,nosuid,nodev,size=128m \
+        -v "$BUILD_TARGET:/build:ro" -v "$CONFIG:/run/newerdb/config.toml:ro" \
+        -e "AWS_ACCESS_KEY_ID=$MINIO_USER" \
+        -e "AWS_SECRET_ACCESS_KEY=$MINIO_PASSWORD" \
+        -e "NEWERDB_NODE_ID=$node_id" \
+        -e "NEWERDB_BOOTSTRAP_USER=$BOOTSTRAP_USER" \
+        -e "NEWERDB_BOOTSTRAP_PASSWORD=$BOOTSTRAP_PASSWORD" \
+        -e RUST_LOG=warn \
+        "$RUST_IMAGE" /build/release/newerdbd --config /run/newerdb/config.toml \
+        >"$DAEMON_LOG" 2>&1
+    [[ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$NODE_NAME")" == "true" ]] \
+        || die "newerdbd container root filesystem is not read-only"
+    wait_ready
+}
+
 wait_saturated() {
     local deadline=$((SECONDS + 120))
     while (( SECONDS < deadline )); do
@@ -338,17 +445,53 @@ wait_saturated() {
             log "all 256 SQL connections are held"
             return 0
         fi
-        if ! kill -0 "$BASELINE_PID" >/dev/null 2>&1; then
-            set +e
-            wait "$BASELINE_PID"
-            local baseline_status=$?
-            set -e
-            BASELINE_PID=""
+        local state
+        state="$(docker inspect -f '{{.State.Status}}' "$BASELINE_NAME" 2>/dev/null || true)"
+        if [[ "$state" == "exited" || "$state" == "dead" ]]; then
+            docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
+            local baseline_status
+            baseline_status="$(docker inspect -f '{{.State.ExitCode}}' "$BASELINE_NAME" 2>/dev/null || true)"
             die "OLTP baseline exited before saturation (status=$baseline_status)"
         fi
         sleep 1
     done
     die "baseline did not hold 256 SQL connections within 120 seconds"
+}
+
+wait_baseline_container() {
+    local preparation_budget=1800
+    if [[ "$PROFILE" == "formal" ]]; then
+        preparation_budget=7200
+    fi
+    local deadline=$((SECONDS + ROUNDS * DURATION_SECS + preparation_budget))
+    local consecutive_inspect_errors=0
+    while (( SECONDS < deadline )); do
+        local state
+        state="$(docker inspect -f '{{.State.Status}}' "$BASELINE_NAME" 2>/dev/null || true)"
+        case "$state" in
+            created|running|restarting)
+                consecutive_inspect_errors=0
+                sleep 5
+                ;;
+            exited|dead)
+                docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
+                local status
+                status="$(docker inspect -f '{{.State.ExitCode}}' "$BASELINE_NAME" 2>/dev/null || true)"
+                [[ "$status" =~ ^[0-9]+$ ]] || return 125
+                return "$status"
+                ;;
+            *)
+                consecutive_inspect_errors=$((consecutive_inspect_errors + 1))
+                if (( consecutive_inspect_errors >= 12 )); then
+                    docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
+                    return 125
+                fi
+                sleep 5
+                ;;
+        esac
+    done
+    docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
+    return 124
 }
 
 run_257_probe() {
@@ -427,25 +570,16 @@ run_admin admin check --backend s3 --root "$ROOT_PREFIX" --bucket "$BUCKET" \
 
 CURRENT_PHASE="daemon-start"
 log "starting read-only newerdbd with max_connections=256"
-docker run -d --name "$NODE_NAME" --network "$NETWORK" --network-alias newerdb \
-    -p "${SQL_PORT}:7432" -p "${METRICS_PORT}:7433" \
-    --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
-    --tmpfs /var/lib/newerdb:rw,nosuid,nodev,size=128m \
-    -v "$BUILD_TARGET:/build:ro" -v "$CONFIG:/run/newerdb/config.toml:ro" \
-    -e "AWS_ACCESS_KEY_ID=$MINIO_USER" \
-    -e "AWS_SECRET_ACCESS_KEY=$MINIO_PASSWORD" \
-    -e "NEWERDB_NODE_ID=node-$RUN_ID" \
-    -e "NEWERDB_BOOTSTRAP_USER=$BOOTSTRAP_USER" \
-    -e "NEWERDB_BOOTSTRAP_PASSWORD=$BOOTSTRAP_PASSWORD" \
-    "$RUST_IMAGE" /build/release/newerdbd --config /run/newerdb/config.toml \
-    >"$DAEMON_LOG" 2>&1
-[[ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$NODE_NAME")" == "true" ]] \
-    || die "newerdbd container root filesystem is not read-only"
-wait_ready
+start_node "node-a-$RUN_ID"
+
+sample_resources &
+SAMPLER_PID=$!
+sleep 1
+kill -0 "$SAMPLER_PID" >/dev/null 2>&1 || die "resource sampler exited before the workload"
 
 CURRENT_PHASE="baseline"
-log "starting ignored baseline in a disposable client container"
-docker run --rm --name "$BASELINE_NAME" --add-host host.docker.internal:host-gateway \
+log "starting ignored baseline in a durable detached client container"
+docker run -d --name "$BASELINE_NAME" --add-host host.docker.internal:host-gateway \
     --network "$NETWORK" -v "$REPO_ROOT:/workspace" -v "$BUILD_TARGET:/build" -v "$ARTIFACT_DIR:/results" \
     "${CARGO_HOME_MOUNT[@]}" -w /workspace -e CARGO_TARGET_DIR=/build \
     "${CARGO_HOME_ENV[@]}" \
@@ -465,8 +599,7 @@ docker run --rm --name "$BASELINE_NAME" --add-host host.docker.internal:host-gat
     -e RUST_BACKTRACE=1 -e RUSTUP_TOOLCHAIN=1.97.1 \
     "${CARGO_HOME_ENV[@]}" "$RUST_IMAGE" \
     cargo test --release -p newerdbd --test oltp_baseline oltp_baseline -- --ignored --nocapture \
-    >"$BASELINE_LOG" 2>&1 &
-BASELINE_PID=$!
+    >"$ARTIFACT_DIR/baseline-container-id.txt"
 wait_saturated
 
 CURRENT_PHASE="saturated-probes"
@@ -475,21 +608,52 @@ docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.Me
     "$NODE_NAME" "$MINIO_NAME" >"$ARTIFACT_DIR/docker-stats-saturated.tsv"
 run_257_probe
 
-log "waiting for the one-round baseline to finish and release all sessions"
+CURRENT_PHASE="baseline-workload"
+log "waiting for the $ROUNDS-round baseline to finish and release all sessions"
 set +e
-wait "$BASELINE_PID"
+wait_baseline_container
 BASELINE_STATUS=$?
 set -e
-BASELINE_PID=""
+if [[ -n "$SAMPLER_PID" ]]; then
+    kill "$SAMPLER_PID" >/dev/null 2>&1 || true
+    wait "$SAMPLER_PID" >/dev/null 2>&1 || true
+    SAMPLER_PID=""
+fi
 if [[ "$BASELINE_STATUS" -ne 0 ]]; then
     tail -n 120 "$BASELINE_LOG" >&2 || true
     die "OLTP baseline failed (status=$BASELINE_STATUS)"
 fi
 [[ -s "$ARTIFACT_DIR/oltp-baseline.json" ]] || die "baseline JSON report is missing"
 metrics >"$ARTIFACT_DIR/metrics-released.prom"
+run_mc du --json "local/$BUCKET/$ROOT_PREFIX" >"$ARTIFACT_DIR/durable-size.json"
 
 CURRENT_PHASE="reconnect"
 run_reconnect_probe
+
+TAKEOVER_ELAPSED_SECS="not-run"
+if [[ "$PROFILE" == "formal" ]]; then
+    CURRENT_PHASE="formal-takeover"
+    log "stopping node A and measuring expiry plus fresh-node recovery"
+    docker logs "$NODE_NAME" >"$DAEMON_A_LOG" 2>&1 || true
+    TAKEOVER_STARTED="$SECONDS"
+    docker rm -f "$NODE_NAME" >/dev/null
+    while (( SECONDS - TAKEOVER_STARTED < 36 )); do
+        sleep 1
+    done
+    start_node "node-b-$RUN_ID"
+    TAKEOVER_ELAPSED_SECS=$((SECONDS - TAKEOVER_STARTED))
+    (( TAKEOVER_ELAPSED_SECS <= 60 )) \
+        || die "fresh-node takeover took ${TAKEOVER_ELAPSED_SECS}s, exceeding 60s"
+    run_host_cli -c "SELECT id, account_id, balance FROM $TABLE WHERE id = 1; UPDATE $TABLE SET balance = balance + 1 WHERE id = 1; SELECT id, account_id, balance FROM $TABLE WHERE id = 1;" \
+        >"$TAKEOVER_LOG" 2>&1 \
+        || die "fresh node did not serve the representative point read/write probe"
+    run_admin admin check --backend s3 --root "$ROOT_PREFIX" --bucket "$BUCKET" \
+        --endpoint http://minio:9000 >"$ARTIFACT_DIR/admin-check-after-takeover.log" 2>&1 \
+        || die "post-takeover durable admin check failed"
+    run_mc ls --recursive "local/$BUCKET/$ROOT_PREFIX" \
+        >"$ARTIFACT_DIR/object-inventory.txt"
+    metrics >"$ARTIFACT_DIR/metrics-after-takeover.prom"
+fi
 
 CURRENT_PHASE="report"
 METRICS_SATURATED="$(awk '$1 == "newerdb_active_connections" { print $2; exit }' "$ARTIFACT_DIR/metrics-saturated.prom")"
@@ -497,33 +661,73 @@ METRICS_RELEASED="$(awk '$1 == "newerdb_active_connections" { print $2; exit }' 
 [[ "$METRICS_SATURATED" == "256" ]] || die "saturation metrics recorded active_connections=$METRICS_SATURATED"
 [[ "$METRICS_RELEASED" == "0" ]] || die "release metrics recorded active_connections=$METRICS_RELEASED"
 
-ROUND_SUMMARY="$(jq -r '.rounds[0] | [.operations, .errors, .unrecovered_errors, .conflict_retries, .protocol_errors, (.sqlstate_errors | tojson), (.rollback_sqlstate_errors | tojson), .tps, .p50_us, .p95_us, .p99_us, .metrics.query_errors_total, .metrics.commits_total, .metrics.wal_batches_total, .metrics.wal_transactions_total, .metrics.object_operations_read_total, .metrics.object_operations_write_total, .metrics.object_operations_delete_total, .metrics.object_operations_per_commit] | @tsv' "$ARTIFACT_DIR/oltp-baseline.json")"
-IFS=$'\t' read -r OPS ERRORS UNRECOVERED_ERRORS CONFLICT_RETRIES PROTOCOL_ERRORS SQLSTATE_ERRORS ROLLBACK_SQLSTATE_ERRORS TPS P50 P95 P99 QUERY_ERRORS COMMITS WAL_BATCHES WAL_TRANSACTIONS OBJECT_READS OBJECT_WRITES OBJECT_DELETES OBJECT_OPS_PER_COMMIT <<<"$ROUND_SUMMARY"
-if [[ "$ERRORS" != "0" || "$UNRECOVERED_ERRORS" != "0" || "$PROTOCOL_ERRORS" != "0" ]]; then
-    die "baseline reported errors=$ERRORS unrecovered_errors=$UNRECOVERED_ERRORS protocol_errors=$PROTOCOL_ERRORS conflict_retries=$CONFLICT_RETRIES sqlstate_errors=$SQLSTATE_ERRORS query_errors=$QUERY_ERRORS"
+ROUND_COUNT="$(jq '.rounds | length' "$ARTIFACT_DIR/oltp-baseline.json")"
+[[ "$ROUND_COUNT" == "$ROUNDS" ]] || die "baseline reported $ROUND_COUNT rounds, expected $ROUNDS"
+jq -e 'all(.rounds[]; .errors == 0 and .unrecovered_errors == 0 and .protocol_errors == 0)' \
+    "$ARTIFACT_DIR/oltp-baseline.json" >/dev/null \
+    || die "one or more baseline rounds reported unrecovered or protocol errors"
+if [[ "$PROFILE" == "formal" ]]; then
+    MEDIAN_TPS="$(jq '[.rounds[].tps] | sort | .[length / 2 | floor]' "$ARTIFACT_DIR/oltp-baseline.json")"
+    MEDIAN_P95_US="$(jq '[.rounds[].p95_us] | sort | .[length / 2 | floor]' "$ARTIFACT_DIR/oltp-baseline.json")"
+    jq -e '
+        def median: sort | .[length / 2 | floor];
+        ([.rounds[].tps] | median) as $median_tps
+        | ([.rounds[].p95_us] | median) as $median_p95
+        | all(.rounds[];
+            .tps >= ($median_tps * 0.85)
+            and .p95_us <= ($median_p95 * 1.15))
+    ' "$ARTIFACT_DIR/oltp-baseline.json" >/dev/null \
+        || die "formal TPS fell or p95 latency rose more than 15% from the three-round median"
 fi
+
+TOTAL_CONFLICT_RETRIES="$(jq '[.rounds[].conflict_retries] | add' "$ARTIFACT_DIR/oltp-baseline.json")"
+TOTAL_UNRECOVERED_ERRORS="$(jq '[.rounds[].unrecovered_errors] | add' "$ARTIFACT_DIR/oltp-baseline.json")"
+TOTAL_PROTOCOL_ERRORS="$(jq '[.rounds[].protocol_errors] | add' "$ARTIFACT_DIR/oltp-baseline.json")"
+PRELOAD_MS="$(jq '.preload_ms' "$ARTIFACT_DIR/oltp-baseline.json")"
+DURABLE_BYTES="$(jq -s '[.[] | .size // 0] | add' "$ARTIFACT_DIR/durable-size.json")"
+PEAK_NODE_RSS_KIB="$(awk 'NR > 1 && $2 > max { max = $2 } END { print max + 0 }' "$ARTIFACT_DIR/resource-samples.tsv")"
+(( PEAK_NODE_RSS_KIB > 0 )) \
+    || die "resource sampler did not capture a valid daemon RSS sample"
 
 STATS_SUMMARY="$(cat "$ARTIFACT_DIR/docker-stats-saturated.tsv")"
 {
-    printf '# OrbStack MinIO connection-saturation smoke\n\n'
+    if [[ "$PROFILE" == "formal" ]]; then
+        printf '# OrbStack MinIO formal OLTP gate\n\n'
+    else
+        printf '# OrbStack MinIO connection-saturation smoke\n\n'
+    fi
     printf '## Result\n\n'
-    printf 'PASS: a real read-only `newerdbd` process backed by a disposable OrbStack MinIO served the ignored OLTP baseline and enforced the 256-connection limit.\n\n'
+    printf 'PASS: a real read-only `newerdbd` process backed by a disposable OrbStack MinIO served every configured OLTP round and enforced the 256-connection limit.\n\n'
     printf '%s\n' '- Finished: '"$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '%s\n' "- Gate profile: \`$PROFILE\`."
     printf '%s\n' '- Build profile: `release` for the daemon, CLI, and benchmark runner.'
     printf '%s\n' '- Read-only root filesystem: `true` (daemon container inspection).'
     printf '%s\n' '- Configured SQL connection limit: `256`; sustained authenticated SQL sessions: `256`; active workers: `64`.'
     printf '%s\n' '- 257th authenticated protocol connection: rejected with a non-zero CLI result while all 256 sessions were held.'
     printf '%s\n' '- Fresh authenticated connection after baseline release: succeeded.'
+    printf '%s\n' "- Verified dataset preload: \`$ROWS\` rows in \`${PRELOAD_MS} ms\`."
     printf '%s\n' '- Saturation/release gauges: `newerdb_active_connections saturated='"$METRICS_SATURATED"'`, released='"$METRICS_RELEASED"'`.'
-    printf '%s\n' '- Error classification: `conflict_retries='"$CONFLICT_RETRIES"'`, `unrecovered_errors='"$UNRECOVERED_ERRORS"'`, `protocol_errors='"$PROTOCOL_ERRORS"'`, `sqlstate_errors='"$SQLSTATE_ERRORS"'`, `rollback_sqlstate_errors='"$ROLLBACK_SQLSTATE_ERRORS"'`.'
+    printf '%s\n' '- Error classification: `conflict_retries='"$TOTAL_CONFLICT_RETRIES"'`, `unrecovered_errors='"$TOTAL_UNRECOVERED_ERRORS"'`, `protocol_errors='"$TOTAL_PROTOCOL_ERRORS"'`.'
+    printf '%s\n' "- Durable bytes under the unique MinIO prefix after the workload: \`$DURABLE_BYTES\`."
+    printf '%s\n' "- Peak daemon RSS from kernel \`VmRSS\` samples every 10 seconds: \`${PEAK_NODE_RSS_KIB} KiB\`."
+    if [[ "$PROFILE" == "formal" ]]; then
+        printf '%s\n' "- Node-A stop through lease expiry and fresh-node readiness: \`${TAKEOVER_ELAPSED_SECS}s\`; representative point read/write passed."
+        printf '%s\n' "- Stability reference: three-round median TPS \`${MEDIAN_TPS}\` and median p95 \`${MEDIAN_P95_US}us\`; every round stayed within the directional 15% guard."
+    fi
     printf '\n### OLTP result\n\n'
-    printf '| rows | connections | active | rounds | duration | operations | errors | conflict retries | unrecovered errors | protocol errors | TPS | p50 | p95 | p99 |\n'
-    printf '|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n'
-    printf '| %s | 256 | 64 | 1 | %ss | %s | %s | %s | %s | %s | %.3f | %sus | %sus | %sus |\n' "$ROWS" "$DURATION_SECS" "$OPS" "$ERRORS" "$CONFLICT_RETRIES" "$UNRECOVERED_ERRORS" "$PROTOCOL_ERRORS" "$TPS" "$P50" "$P95" "$P99"
+    printf '| rows | connections | active | round | duration | operations | errors | TPS | p50 | p95 | p99 | read p50 | read p95 | read p99 | update p50 | update p95 | update p99 |\n'
+    printf '|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n'
+    jq -r --arg rows "$ROWS" --arg duration "$DURATION_SECS" '
+        .rounds[]
+        | "| \($rows) | 256 | 64 | \(.round) | \($duration)s | \(.operations) | \(.errors) | \(.tps) | \(.p50_us)us | \(.p95_us)us | \(.p99_us)us | \(.read_p50_us)us | \(.read_p95_us)us | \(.read_p99_us)us | \(.update_p50_us)us | \(.update_p95_us)us | \(.update_p99_us)us |"
+    ' "$ARTIFACT_DIR/oltp-baseline.json"
     printf '\n### Durable/object-store and transaction counters\n\n'
-    printf '| query errors | commits | WAL batches | WAL transactions | object reads | object writes | object deletes | object operations/commit |\n'
-    printf '|---:|---:|---:|---:|---:|---:|---:|---:|\n'
-    printf '| %s | %s | %s | %s | %s | %s | %s | %s |\n' "$QUERY_ERRORS" "$COMMITS" "$WAL_BATCHES" "$WAL_TRANSACTIONS" "$OBJECT_READS" "$OBJECT_WRITES" "$OBJECT_DELETES" "$OBJECT_OPS_PER_COMMIT"
+    printf '| round | query errors | commits | WAL batches | WAL transactions | tx/WAL batch | object reads | object writes | object deletes | object operations/commit |\n'
+    printf '|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n'
+    jq -r '
+        .rounds[]
+        | "| \(.round) | \(.metrics.query_errors_total) | \(.metrics.commits_total) | \(.metrics.wal_batches_total) | \(.metrics.wal_transactions_total) | \(.metrics.transactions_per_wal_batch) | \(.metrics.object_operations_read_total) | \(.metrics.object_operations_write_total) | \(.metrics.object_operations_delete_total) | \(.metrics.object_operations_per_commit) |"
+    ' "$ARTIFACT_DIR/oltp-baseline.json"
     printf '\n### CPU/memory observation\n\n```text\n%s\n```\n' "$STATS_SUMMARY"
     printf '### Raw evidence\n\n'
     printf '%s\n' "- Baseline JSON: \`$ARTIFACT_DIR/oltp-baseline.json\`"
@@ -532,11 +736,25 @@ STATS_SUMMARY="$(cat "$ARTIFACT_DIR/docker-stats-saturated.tsv")"
     printf '%s\n' "- Saturation metrics: \`$ARTIFACT_DIR/metrics-saturated.prom\`"
     printf '%s\n' "- Release metrics: \`$ARTIFACT_DIR/metrics-released.prom\`"
     printf '%s\n' "- CPU/memory sample: \`$ARTIFACT_DIR/docker-stats-saturated.tsv\`"
+    printf '%s\n' "- Continuous resource samples: \`$ARTIFACT_DIR/resource-samples.tsv\`"
+    printf '%s\n' "- Resource-sampler diagnostics: \`$RESOURCE_SAMPLER_ERRORS\`"
+    printf '%s\n' "- Durable-size evidence: \`$ARTIFACT_DIR/durable-size.json\`"
     printf '%s\n' "- 257th connection diagnostic: \`$EXTRA_LOG\`"
     printf '%s\n' "- Post-release reconnect diagnostic: \`$RECONNECT_LOG\`"
+    if [[ "$PROFILE" == "formal" ]]; then
+        printf '%s\n' "- Node-A daemon log: \`$DAEMON_A_LOG\`"
+        printf '%s\n' "- Fresh-node takeover probe: \`$TAKEOVER_LOG\`"
+        printf '%s\n' "- Post-takeover admin check: \`$ARTIFACT_DIR/admin-check-after-takeover.log\`"
+        printf '%s\n' "- Durable object inventory: \`$ARTIFACT_DIR/object-inventory.txt\`"
+        printf '%s\n' "- Post-takeover metrics: \`$ARTIFACT_DIR/metrics-after-takeover.prom\`"
+    fi
     printf '%s\n' "- Cleanup check: \`$ARTIFACT_DIR/cleanup-check.txt\`"
     printf '\n### Scope boundary\n\n'
-    printf '%s\n' 'This is a short 100,000-row × 256-connection × 64-active × one-round smoke only. It is not the requested 10,000,000-row × 256-connection × 64-active × 3-round × 600-second performance gate, nor a 1 TiB or three-round regression result.'
+    if [[ "$PROFILE" == "formal" ]]; then
+        printf '%s\n' 'This result closes only the configured 10,000,000-row × 256-connection × 64-active × 3-round × 600-second gate and its within-run 15% stability guard. It is not the 1 TiB/60-second takeover gate and is not a customer latency SLO.'
+    else
+        printf '%s\n' "This is a short ${ROWS}-row × 256-connection × 64-active × one-round smoke only. It is not the requested 10,000,000-row × 256-connection × 64-active × 3-round × 600-second performance gate, nor a 1 TiB or three-round regression result."
+    fi
     printf '%s\n' 'MinIO credentials, bootstrap password, and per-run object-store prefix credentials were generated/injected ephemerally and are not recorded here. The MinIO volume, network, daemon, and client containers are removed by the trap; the raw benchmark artifacts remain under the target path above for inspection.'
 } >"$RESULTS"
 

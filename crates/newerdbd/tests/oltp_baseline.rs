@@ -27,6 +27,7 @@ const DEFAULT_BATCH_ROWS: usize = 1_000;
 const DEFAULT_MAX_LATENCY_SAMPLES: usize = 100_000;
 const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
 const MAX_CONFLICT_RETRIES: u64 = 3;
+const PRELOAD_PROGRESS_ROWS: usize = 100_000;
 
 #[derive(Debug, Clone)]
 struct BaselineConfig {
@@ -266,6 +267,14 @@ struct RoundReport {
     p50_us: u64,
     p95_us: u64,
     p99_us: u64,
+    read_latency_samples: usize,
+    read_p50_us: u64,
+    read_p95_us: u64,
+    read_p99_us: u64,
+    update_latency_samples: usize,
+    update_p50_us: u64,
+    update_p95_us: u64,
+    update_p99_us: u64,
     metrics: MetricsDelta,
     metrics_before_file: String,
     metrics_after_file: String,
@@ -291,6 +300,8 @@ struct WorkerStats {
     sqlstate_errors: BTreeMap<String, u64>,
     rollback_sqlstate_errors: BTreeMap<String, u64>,
     latencies_us: Vec<u64>,
+    read_latencies_us: Vec<u64>,
+    update_latencies_us: Vec<u64>,
     fatal_error: Option<String>,
 }
 
@@ -424,6 +435,7 @@ async fn prepare_dataset(connection: &mut Connection, config: &BaselineConfig) -
     let mut start = 0_usize;
     while start < config.rows {
         let count = (config.rows - start).min(config.batch_rows);
+        let end = start + count;
         let sql = insert_batch_sql(&config.table, start, count)?;
         query_ok(
             connection,
@@ -431,8 +443,12 @@ async fn prepare_dataset(connection: &mut Connection, config: &BaselineConfig) -
             config.query_timeout,
             "preload benchmark rows",
         )
-        .await?;
-        start += count;
+        .await
+        .with_context(|| format!("preload benchmark rows [{start},{end})"))?;
+        start = end;
+        if start.is_multiple_of(PRELOAD_PROGRESS_ROWS) {
+            println!("preload progress rows={start}/{}", config.rows);
+        }
     }
 
     let messages = query_messages(
@@ -442,6 +458,9 @@ async fn prepare_dataset(connection: &mut Connection, config: &BaselineConfig) -
         "verify benchmark row count",
     )
     .await?;
+    if let Some(error) = error_message(&messages) {
+        bail!("verify benchmark row count returned {error}");
+    }
     let actual = first_bigint(&messages).context("COUNT(*) returned no BIGINT")?;
     if actual != u64::try_from(config.rows).context("row count does not fit in u64")? {
         bail!("preload inserted {actual} rows, expected {}", config.rows);
@@ -471,6 +490,7 @@ fn insert_batch_sql(table: &str, start: usize, count: usize) -> Result<String> {
     Ok(sql)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_round(
     connections: &mut [Option<Connection>],
     config: &BaselineConfig,
@@ -512,6 +532,10 @@ async fn run_round(
             &stats.rollback_sqlstate_errors,
         );
         combined.latencies_us.extend(stats.latencies_us);
+        combined.read_latencies_us.extend(stats.read_latencies_us);
+        combined
+            .update_latencies_us
+            .extend(stats.update_latencies_us);
         if let Some(error) = stats.fatal_error {
             combined.fatal_error = Some(error);
         }
@@ -544,6 +568,8 @@ async fn run_round(
         .with_context(|| format!("write {}", metrics_after_file.display()))?;
 
     combined.latencies_us.sort_unstable();
+    combined.read_latencies_us.sort_unstable();
+    combined.update_latencies_us.sort_unstable();
     let elapsed_secs = elapsed.as_secs_f64();
     Ok(RoundReport {
         round,
@@ -562,6 +588,14 @@ async fn run_round(
         p50_us: percentile(&combined.latencies_us, 1, 2),
         p95_us: percentile(&combined.latencies_us, 95, 100),
         p99_us: percentile(&combined.latencies_us, 99, 100),
+        read_latency_samples: combined.read_latencies_us.len(),
+        read_p50_us: percentile(&combined.read_latencies_us, 1, 2),
+        read_p95_us: percentile(&combined.read_latencies_us, 95, 100),
+        read_p99_us: percentile(&combined.read_latencies_us, 99, 100),
+        update_latency_samples: combined.update_latencies_us.len(),
+        update_p50_us: percentile(&combined.update_latencies_us, 1, 2),
+        update_p95_us: percentile(&combined.update_latencies_us, 95, 100),
+        update_p99_us: percentile(&combined.update_latencies_us, 99, 100),
         metrics: MetricsDelta::between(before, &after),
         metrics_before_file: metrics_before_file.display().to_string(),
         metrics_after_file: metrics_after_file.display().to_string(),
@@ -583,6 +617,9 @@ async fn run_worker(
         .wrapping_add(slot as u64);
     let mut rng = DeterministicRng::new(seed);
     let rows = u64::try_from(config.rows).unwrap_or(u64::MAX);
+    let worker_sample_limit = config
+        .max_latency_samples
+        .div_ceil(config.active_connections);
 
     while Instant::now() < deadline {
         let draw = rng.next();
@@ -670,10 +707,15 @@ async fn run_worker(
             }
         }
         stats.operations += 1;
-        if stats.latencies_us.len() < config.max_latency_samples {
-            stats
-                .latencies_us
-                .push(u64::try_from(operation_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if stats.latencies_us.len() < worker_sample_limit {
+            let latency =
+                u64::try_from(operation_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            stats.latencies_us.push(latency);
+            if is_update {
+                stats.update_latencies_us.push(latency);
+            } else {
+                stats.read_latencies_us.push(latency);
+            }
         }
         if stats.fatal_error.is_some() {
             break;
@@ -881,7 +923,7 @@ async fn write_report(config: &BaselineConfig, report: &BaselineReport) -> Resul
         .context("write OLTP JSON report")?;
 
     let mut tsv = String::from(
-        "round\telapsed_ms\toperations\tread_operations\tupdate_operations\terrors\ttps\tlatency_samples\tp50_us\tp95_us\tp99_us\tqueries_total_delta\tquery_errors_total_delta\tcommits_total_delta\tquery_duration_count_delta\tquery_duration_sum_seconds_delta\twal_batches_delta\twal_transactions_delta\tgroup_commit_batches_delta\tgroup_commit_max_transactions\ttransactions_per_wal_batch\tobject_operations_read_delta\tobject_operations_write_delta\tobject_operations_delete_delta\tobject_bytes_read_delta\tobject_bytes_write_delta\tobject_operations_per_commit\tconflict_retries\tunrecovered_errors\tprotocol_errors\tsqlstate_errors\trollback_sqlstate_errors\n",
+        "round\telapsed_ms\toperations\tread_operations\tupdate_operations\terrors\ttps\tlatency_samples\tp50_us\tp95_us\tp99_us\tread_latency_samples\tread_p50_us\tread_p95_us\tread_p99_us\tupdate_latency_samples\tupdate_p50_us\tupdate_p95_us\tupdate_p99_us\tqueries_total_delta\tquery_errors_total_delta\tcommits_total_delta\tquery_duration_count_delta\tquery_duration_sum_seconds_delta\twal_batches_delta\twal_transactions_delta\tgroup_commit_batches_delta\tgroup_commit_max_transactions\ttransactions_per_wal_batch\tobject_operations_read_delta\tobject_operations_write_delta\tobject_operations_delete_delta\tobject_bytes_read_delta\tobject_bytes_write_delta\tobject_operations_per_commit\tconflict_retries\tunrecovered_errors\tprotocol_errors\tsqlstate_errors\trollback_sqlstate_errors\n",
     );
     for round in &report.rounds {
         let object_operations_per_commit = round
@@ -892,45 +934,52 @@ async fn write_report(config: &BaselineConfig, report: &BaselineReport) -> Resul
             .metrics
             .transactions_per_wal_batch
             .map_or_else(|| "null".to_owned(), |value| format!("{value:.6}"));
-        writeln!(
-            tsv,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.6}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{}\t{}\t{}\t{}\t{}\t{}",
-            round.round,
-            round.elapsed_ms,
-            round.operations,
-            round.read_operations,
-            round.update_operations,
-            round.errors,
-            round.tps,
-            round.latency_samples,
-            round.p50_us,
-            round.p95_us,
-            round.p99_us,
-            round.metrics.queries_total,
-            round.metrics.query_errors_total,
-            round.metrics.commits_total,
-            round.metrics.query_duration_count,
-            round.metrics.query_duration_sum_seconds,
-            round.metrics.wal_batches_total,
-            round.metrics.wal_transactions_total,
-            round.metrics.group_commit_batches_total,
-            round.metrics.group_commit_max_transactions,
+        let fields = vec![
+            round.round.to_string(),
+            round.elapsed_ms.to_string(),
+            round.operations.to_string(),
+            round.read_operations.to_string(),
+            round.update_operations.to_string(),
+            round.errors.to_string(),
+            format!("{:.3}", round.tps),
+            round.latency_samples.to_string(),
+            round.p50_us.to_string(),
+            round.p95_us.to_string(),
+            round.p99_us.to_string(),
+            round.read_latency_samples.to_string(),
+            round.read_p50_us.to_string(),
+            round.read_p95_us.to_string(),
+            round.read_p99_us.to_string(),
+            round.update_latency_samples.to_string(),
+            round.update_p50_us.to_string(),
+            round.update_p95_us.to_string(),
+            round.update_p99_us.to_string(),
+            format!("{:.0}", round.metrics.queries_total),
+            format!("{:.0}", round.metrics.query_errors_total),
+            format!("{:.0}", round.metrics.commits_total),
+            format!("{:.0}", round.metrics.query_duration_count),
+            format!("{:.6}", round.metrics.query_duration_sum_seconds),
+            format!("{:.0}", round.metrics.wal_batches_total),
+            format!("{:.0}", round.metrics.wal_transactions_total),
+            format!("{:.0}", round.metrics.group_commit_batches_total),
+            format!("{:.0}", round.metrics.group_commit_max_transactions),
             transactions_per_wal_batch,
-            round.metrics.object_operations_read_total,
-            round.metrics.object_operations_write_total,
-            round.metrics.object_operations_delete_total,
-            round.metrics.object_bytes_read_total,
-            round.metrics.object_bytes_write_total,
+            format!("{:.0}", round.metrics.object_operations_read_total),
+            format!("{:.0}", round.metrics.object_operations_write_total),
+            format!("{:.0}", round.metrics.object_operations_delete_total),
+            format!("{:.0}", round.metrics.object_bytes_read_total),
+            format!("{:.0}", round.metrics.object_bytes_write_total),
             object_operations_per_commit,
-            round.conflict_retries,
-            round.unrecovered_errors,
-            round.protocol_errors,
+            round.conflict_retries.to_string(),
+            round.unrecovered_errors.to_string(),
+            round.protocol_errors.to_string(),
             serde_json::to_string(&round.sqlstate_errors)
                 .expect("serializing SQLSTATE counts cannot fail"),
             serde_json::to_string(&round.rollback_sqlstate_errors)
                 .expect("serializing rollback SQLSTATE counts cannot fail"),
-        )
-        .expect("writing an in-memory TSV report cannot fail");
+        ];
+        writeln!(tsv, "{}", fields.join("\t"))
+            .expect("writing an in-memory TSV report cannot fail");
     }
     tokio::fs::write(config.result_dir.join("oltp-baseline.tsv"), tsv)
         .await
@@ -1165,6 +1214,14 @@ async fn metrics_delta_is_written_to_json_and_tsv() -> Result<()> {
             p50_us: 10,
             p95_us: 20,
             p99_us: 30,
+            read_latency_samples: 3,
+            read_p50_us: 8,
+            read_p95_us: 12,
+            read_p99_us: 12,
+            update_latency_samples: 2,
+            update_p50_us: 20,
+            update_p95_us: 30,
+            update_p99_us: 30,
             metrics: MetricsDelta {
                 queries_total: 5.0,
                 query_errors_total: 0.0,
@@ -1202,6 +1259,8 @@ async fn metrics_delta_is_written_to_json_and_tsv() -> Result<()> {
     assert_eq!(json["rounds"][0]["conflict_retries"].as_u64(), Some(2));
     assert_eq!(json["rounds"][0]["unrecovered_errors"].as_u64(), Some(0));
     assert_eq!(json["rounds"][0]["protocol_errors"].as_u64(), Some(0));
+    assert_eq!(json["rounds"][0]["read_p95_us"].as_u64(), Some(12));
+    assert_eq!(json["rounds"][0]["update_p95_us"].as_u64(), Some(30));
     assert_eq!(
         json["rounds"][0]["sqlstate_errors"]["40001"].as_u64(),
         Some(2)

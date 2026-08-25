@@ -262,6 +262,10 @@ pub struct IndexCatalog {
     pub id: Uuid,
     pub name: String,
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub key_expressions: Vec<Expr>,
+    #[serde(default)]
+    pub predicate: Option<Expr>,
     pub unique: bool,
     #[serde(default)]
     pub enforces_unique: bool,

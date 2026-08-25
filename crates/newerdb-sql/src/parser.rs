@@ -427,10 +427,23 @@ impl Parser {
             self.expect_keyword(Keyword::References)?;
             let references = self.parse_qualified_name()?;
             let referenced_columns = self.parse_parenthesized_ident_list()?;
+            let mut on_delete = ReferentialAction::Restrict;
+            let mut on_update = ReferentialAction::Restrict;
+            while self.consume_keyword(Keyword::On).is_some() {
+                if self.consume_keyword(Keyword::Delete).is_some() {
+                    on_delete = self.parse_referential_action()?;
+                } else if self.consume_keyword(Keyword::Update).is_some() {
+                    on_update = self.parse_referential_action()?;
+                } else {
+                    return Err(self.error_here("expected DELETE or UPDATE after ON"));
+                }
+            }
             TableConstraint::ForeignKey {
                 columns,
                 references,
                 referenced_columns,
+                on_delete,
+                on_update,
             }
         } else if self.consume_keyword(Keyword::Check).is_some() {
             TableConstraint::Check(self.parse_parenthesized_expr()?)
@@ -445,6 +458,22 @@ impl Parser {
                 constraint: Box::new(constraint),
             }),
         )
+    }
+
+    fn parse_referential_action(&mut self) -> Result<ReferentialAction, ParseError> {
+        if self.consume_keyword(Keyword::Restrict).is_some() {
+            Ok(ReferentialAction::Restrict)
+        } else if self.consume_keyword(Keyword::Cascade).is_some() {
+            Ok(ReferentialAction::Cascade)
+        } else if self.consume_keyword(Keyword::Set).is_some() {
+            self.expect_keyword(Keyword::Null)?;
+            Ok(ReferentialAction::SetNull)
+        } else if self.consume_keyword(Keyword::No).is_some() {
+            self.expect_keyword(Keyword::Action)?;
+            Ok(ReferentialAction::Restrict)
+        } else {
+            Err(self.error_here("expected RESTRICT, CASCADE, SET NULL, or NO ACTION"))
+        }
     }
 
     fn parse_create_index(
@@ -628,36 +657,51 @@ impl Parser {
         self.expect_keyword(Keyword::Table)?;
         let name = self.parse_qualified_name()?;
         let action = if self.consume_keyword(Keyword::Add).is_some() {
-            let if_not_exists = if self.consume_keyword(Keyword::Column).is_some() {
-                false
+            if self.consume_keyword(Keyword::Column).is_some() {
+                let if_not_exists = if self.consume_keyword(Keyword::If).is_some() {
+                    self.expect_keyword(Keyword::Not)?;
+                    self.expect_keyword(Keyword::Exists)?;
+                    true
+                } else {
+                    false
+                };
+                AlterTableAction::AddColumn {
+                    if_not_exists,
+                    column: self.parse_column_def()?,
+                }
             } else {
-                return Err(self.error_here("ALTER TABLE ADD currently requires COLUMN"));
-            };
-            let if_not_exists = if self.consume_keyword(Keyword::If).is_some() {
-                self.expect_keyword(Keyword::Not)?;
-                self.expect_keyword(Keyword::Exists)?;
-                true
-            } else {
-                if_not_exists
-            };
-            AlterTableAction::AddColumn {
-                if_not_exists,
-                column: self.parse_column_def()?,
+                AlterTableAction::AddConstraint(self.parse_table_constraint()?)
             }
         } else if self.consume_keyword(Keyword::Drop).is_some() {
-            self.expect_keyword(Keyword::Column)?;
-            let if_exists = if self.consume_keyword(Keyword::If).is_some() {
-                self.expect_keyword(Keyword::Exists)?;
-                true
+            if self.consume_keyword(Keyword::Column).is_some() {
+                let if_exists = if self.consume_keyword(Keyword::If).is_some() {
+                    self.expect_keyword(Keyword::Exists)?;
+                    true
+                } else {
+                    false
+                };
+                let column = self.expect_ident()?;
+                let cascade = self.consume_keyword(Keyword::Cascade).is_some();
+                AlterTableAction::DropColumn {
+                    if_exists,
+                    name: column,
+                    cascade,
+                }
             } else {
-                false
-            };
-            let column = self.expect_ident()?;
-            let cascade = self.consume_keyword(Keyword::Cascade).is_some();
-            AlterTableAction::DropColumn {
-                if_exists,
-                name: column,
-                cascade,
+                self.expect_keyword(Keyword::Constraint)?;
+                let if_exists = if self.consume_keyword(Keyword::If).is_some() {
+                    self.expect_keyword(Keyword::Exists)?;
+                    true
+                } else {
+                    false
+                };
+                let name = self.expect_ident()?;
+                let cascade = self.consume_keyword(Keyword::Cascade).is_some();
+                AlterTableAction::DropConstraint {
+                    if_exists,
+                    name,
+                    cascade,
+                }
             }
         } else if self.consume_keyword(Keyword::Rename).is_some() {
             if self.consume_keyword(Keyword::Column).is_some() {
@@ -674,9 +718,7 @@ impl Parser {
                 }
             }
         } else {
-            return Err(
-                self.error_here("expected ADD COLUMN, DROP COLUMN, or RENAME after ALTER TABLE")
-            );
+            return Err(self.error_here("expected ADD, DROP, or RENAME after ALTER TABLE"));
         };
         Ok(AlterTable {
             name,

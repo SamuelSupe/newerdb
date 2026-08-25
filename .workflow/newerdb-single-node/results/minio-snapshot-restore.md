@@ -6,7 +6,7 @@
 - Images: `rust:1.97.1-bookworm`, `minio/minio:RELEASE.2025-07-23T15-54-02Z`, `minio/mc:RELEASE.2025-08-13T08-35-41Z`
 - Build profile: `release` (workspace binaries built inside OrbStack)
 - Started UTC: `2026-08-23T15:54:08Z`; finished UTC: `2026-08-23T15:57:35Z`; elapsed seconds: `207`.
-- Evidence report: `/Users/livesite/Documents/ChatGPT/newerdb/.workflow/newerdb-single-node/results/minio-snapshot-restore.md`
+- Evidence report: `./.workflow/newerdb-single-node/results/minio-snapshot-restore.md`
 - Lease timing: source stop completed UTC `2026-08-23T15:55:07Z`; wait requested `40` seconds; wait completed UTC `2026-08-23T15:55:47Z` after `40` seconds; compact started UTC `2026-08-23T15:55:47Z`.
 - Source prefix: `acceptance/minio-snapshot-restore-1787500448-61763/source`
 - Target prefix: `acceptance/minio-snapshot-restore-1787500448-61763/target`

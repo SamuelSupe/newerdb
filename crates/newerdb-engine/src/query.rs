@@ -1,7 +1,8 @@
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     fs::{File, OpenOptions},
+    hash::{Hash, Hasher},
     io::{BufRead, BufReader, BufWriter, Write},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -10,7 +11,7 @@ use std::{
 use newerdb_sql::{
     BinaryOperator, Expr, ExprKind, FrameBound, FrameUnit, FunctionCall, JoinConstraint, JoinKind,
     Literal, NullsOrder, OrderDirection, QualifiedName, Query, QueryBody, SelectCore, SelectItem,
-    SetOperator, TableRef,
+    SetOperator, TableRef, WindowSpec,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -32,9 +33,11 @@ struct Relation {
     columns: Vec<RelationColumn>,
     rows: RowStore,
     estimated_rows: u64,
+    hidden_columns: usize,
 }
 
 const ORDER_BY_MEMORY_BYTES: usize = DEFAULT_QUERY_MEMORY_BYTES;
+const HASH_JOIN_PARTITIONS: usize = 64;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SortRecord {
@@ -64,6 +67,26 @@ struct SetGroup {
     right_count: usize,
 }
 
+#[derive(Debug)]
+struct WindowInputRecord {
+    row_index: usize,
+    partition_key: Vec<u8>,
+    order_values: Vec<Value>,
+    row: Row,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WindowResultRecord {
+    row_index: usize,
+    value: Value,
+}
+
+struct WindowValueStore {
+    _files: SpillFiles,
+    readers: Vec<BufReader<File>>,
+    heads: Vec<Option<WindowResultRecord>>,
+}
+
 #[derive(Debug, Default)]
 struct SpillFiles(Vec<PathBuf>);
 
@@ -72,6 +95,51 @@ impl Drop for SpillFiles {
         for path in &self.0 {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+impl WindowValueStore {
+    fn new(files: SpillFiles) -> EngineResult<Self> {
+        let mut readers = files
+            .0
+            .iter()
+            .map(|path| {
+                File::open(path).map(BufReader::new).map_err(|error| {
+                    EngineError::new("58030", format!("open window result spill file: {error}"))
+                })
+            })
+            .collect::<EngineResult<Vec<_>>>()?;
+        let heads = readers
+            .iter_mut()
+            .map(read_window_result_record)
+            .collect::<EngineResult<Vec<_>>>()?;
+        Ok(Self {
+            _files: files,
+            readers,
+            heads,
+        })
+    }
+
+    fn next(
+        &mut self,
+        cancellation: Option<&AtomicBool>,
+    ) -> EngineResult<Option<WindowResultRecord>> {
+        check_query_cancellation(cancellation)?;
+        let Some(next) = self
+            .heads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| record.as_ref().map(|record| (index, record.row_index)))
+            .min_by_key(|(_, row_index)| *row_index)
+            .map(|(index, _)| index)
+        else {
+            return Ok(None);
+        };
+        let record = self.heads[next]
+            .take()
+            .expect("selected window spill run has a head record");
+        self.heads[next] = read_window_result_record(&mut self.readers[next])?;
+        Ok(Some(record))
     }
 }
 
@@ -93,6 +161,8 @@ struct QueryEnvironment<'a> {
     parameters: &'a [Value],
     cancellation: Option<&'a AtomicBool>,
     view_stack: Vec<uuid::Uuid>,
+    outer_context: Option<EvalContext<'a>>,
+    row_computed_bindings: Vec<(Expr, usize)>,
 }
 
 impl QueryEnvironment<'_> {
@@ -112,6 +182,20 @@ pub(crate) fn table_ids(
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
+}
+
+pub(crate) fn count_star_table_id(
+    catalog: &Catalog,
+    database_name: &str,
+    query: &Query,
+) -> Option<uuid::Uuid> {
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    let name = count_star_table_name(select)?;
+    resolve_table(catalog, database_name, name)
+        .ok()
+        .map(|table| table.id)
 }
 
 pub(crate) enum QueryAccessPath {
@@ -242,7 +326,7 @@ pub(crate) fn explain_query(
         }
         if !window_expressions(select).is_empty() {
             operators.push(format!(
-                "PartitionedWindow(state_memory_bytes={DEFAULT_QUERY_MEMORY_BYTES})"
+                "PartitionedWindow(partitions={HASH_JOIN_PARTITIONS}, state_memory_bytes={DEFAULT_QUERY_MEMORY_BYTES}, spill=true)"
             ));
         }
         if select.distinct {
@@ -299,6 +383,9 @@ fn collect_explain_join_choices(
         };
         output.push(format!(
             "StreamingHashJoin(build={build}, estimated_build_rows={build_rows}, build_memory_bytes={DEFAULT_QUERY_MEMORY_BYTES})"
+        ));
+        output.push(format!(
+            "GraceHashPartitioning(partitions={HASH_JOIN_PARTITIONS}, spill=true)"
         ));
     }
     Ok(())
@@ -429,6 +516,8 @@ pub(crate) fn materialize_source(
         parameters,
         cancellation: None,
         view_stack: Vec::new(),
+        outer_context: None,
+        row_computed_bindings: Vec::new(),
     };
     let relation = execute_table_ref(&mut environment, reference)?;
     Ok(MaterializedSource {
@@ -441,6 +530,39 @@ pub(crate) fn materialize_source(
             })
             .collect(),
         rows: relation.rows.into_vec_bounded("DML source")?,
+    })
+}
+
+pub(crate) fn materialize_sources(
+    catalog: &Catalog,
+    database_name: &str,
+    runtime: &DatabaseRuntime,
+    transaction: &mut Transaction,
+    references: &[TableRef],
+    parameters: &[Value],
+) -> EngineResult<MaterializedSource> {
+    let mut environment = QueryEnvironment {
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        parameters,
+        cancellation: None,
+        view_stack: Vec::new(),
+        outer_context: None,
+        row_computed_bindings: Vec::new(),
+    };
+    let relation = execute_from(&mut environment, references)?;
+    Ok(MaterializedSource {
+        columns: relation
+            .columns
+            .into_iter()
+            .map(|column| MaterializedSourceColumn {
+                name: column.output.name,
+                qualifiers: column.qualifiers,
+            })
+            .collect(),
+        rows: relation.rows.into_vec_bounded("DML sources")?,
     })
 }
 
@@ -461,6 +583,8 @@ pub(crate) fn execute(
         parameters,
         cancellation,
         view_stack: Vec::new(),
+        outer_context: None,
+        row_computed_bindings: Vec::new(),
     };
     let relation = execute_query(&mut environment, query)?;
     let columns = relation
@@ -490,6 +614,8 @@ pub(crate) fn execute_rows(
         parameters,
         cancellation: None,
         view_stack: Vec::new(),
+        outer_context: None,
+        row_computed_bindings: Vec::new(),
     };
     execute_query(&mut environment, query)?
         .rows
@@ -499,7 +625,7 @@ pub(crate) fn execute_rows(
 fn execute_query(environment: &mut QueryEnvironment<'_>, query: &Query) -> EngineResult<Relation> {
     environment.check_cancelled()?;
     let relation = match &query.body {
-        QueryBody::Select(select) => execute_select(environment, select)?,
+        QueryBody::Select(select) => execute_select(environment, select, &query.order_by)?,
         QueryBody::SetOperation {
             left,
             op,
@@ -514,82 +640,178 @@ fn execute_query(environment: &mut QueryEnvironment<'_>, query: &Query) -> Engin
     apply_order_limit(environment, relation, query)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_select(
     environment: &mut QueryEnvironment<'_>,
     select: &SelectCore,
+    order_by: &[newerdb_sql::OrderByExpr],
 ) -> EngineResult<Relation> {
+    if let Some(relation) = execute_count_star(environment, select)? {
+        return Ok(relation);
+    }
     let source = execute_select_source(environment, &select.from, select.where_clause.as_ref())?;
     let source_columns = source.columns;
-    let mut filtered = RowStoreBuilder::default();
-    source
-        .rows
-        .for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
-            for row in batch {
-                environment.check_cancelled()?;
-                let mut context = relation_context(&source_columns, &row, environment.parameters);
-                if let Some(predicate) = &select.where_clause {
+    let filtered = if let Some(predicate) = &select.where_clause {
+        let mut filtered = RowStoreBuilder::default();
+        source
+            .rows
+            .for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+                for row in batch {
+                    environment.check_cancelled()?;
+                    let mut context = relation_context(
+                        &source_columns,
+                        &row,
+                        environment.parameters,
+                        environment.outer_context.as_ref(),
+                    );
                     prepare_subqueries(environment, &mut context, predicate)?;
                     if context.evaluate(predicate)?.as_predicate()? != Some(true) {
                         continue;
                     }
+                    filtered.push(row)?;
                 }
-                filtered.push(row)?;
-            }
-            Ok(())
-        })?;
-    let filtered = filtered.finish()?;
+                Ok(())
+            })?;
+        filtered.finish()?
+    } else {
+        source.rows
+    };
 
     let has_aggregate = select.projection.iter().any(select_item_has_aggregate)
         || select.having.as_ref().is_some_and(expression_has_aggregate);
     let windows = window_expressions(select);
-    let columns = projection_columns(&select.projection, &source_columns)?;
+    let mut columns = projection_columns(&select.projection, &source_columns)?;
+    let hidden_order_columns =
+        if !has_aggregate && select.group_by.is_empty() && windows.is_empty() && !select.distinct {
+            hidden_order_columns(order_by, &columns, &source_columns)
+        } else {
+            Vec::new()
+        };
+    columns.extend(
+        hidden_order_columns
+            .iter()
+            .map(|(_, column)| column.clone()),
+    );
     let mut rows = if has_aggregate || !select.group_by.is_empty() {
-        if !windows.is_empty() {
+        if !windows.is_empty()
+            && select
+                .projection
+                .iter()
+                .any(|item| matches!(item, SelectItem::Wildcard { .. }))
+        {
             return Err(EngineError::feature_not_supported(
-                "combining grouped aggregation with window functions",
+                "grouped window projections with wildcard columns",
             ));
         }
-        execute_grouped(environment, select, &source_columns, &filtered)?
+        let grouped = execute_grouped(
+            environment,
+            select,
+            &source_columns,
+            &filtered,
+            !windows.is_empty(),
+        )?;
+        if windows.is_empty() {
+            grouped
+        } else {
+            let hidden_expressions = grouped_window_input_expressions(select);
+            let mut grouped_columns = columns.clone();
+            grouped_columns.extend(hidden_expressions.iter().enumerate().map(|(index, _)| {
+                RelationColumn {
+                    output: OutputColumn {
+                        name: format!("__GROUPED_WINDOW_INPUT_{index}"),
+                        data_type: DataType::Text,
+                        nullable: true,
+                    },
+                    qualifiers: Vec::new(),
+                }
+            }));
+            apply_grouped_windows(
+                environment,
+                &grouped_columns,
+                &grouped,
+                &select.projection,
+                &hidden_expressions,
+                columns.len(),
+            )?
+        }
     } else {
         let mut projected = RowStoreBuilder::default();
         if windows.is_empty() {
             filtered.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
                 for row in batch {
                     environment.check_cancelled()?;
-                    let mut context =
-                        relation_context(&source_columns, &row, environment.parameters);
-                    prepare_projection_subqueries(environment, &mut context, &select.projection)?;
-                    projected.push(project_row(
-                        &select.projection,
+                    let mut context = relation_context(
                         &source_columns,
                         &row,
-                        &context,
-                    )?)?;
+                        environment.parameters,
+                        environment.outer_context.as_ref(),
+                    );
+                    prepare_projection_subqueries(environment, &mut context, &select.projection)?;
+                    let mut projected_row =
+                        project_row(&select.projection, &source_columns, &row, &context)?;
+                    append_hidden_order_values(
+                        environment,
+                        &mut context,
+                        &hidden_order_columns,
+                        &mut projected_row,
+                    )?;
+                    projected.push(projected_row)?;
                 }
                 Ok(())
             })?;
-        } else {
+        } else if matches!(&filtered, RowStore::Memory(_)) {
             let filtered = filtered.into_vec_bounded("window")?;
             let window_values = windows
                 .iter()
                 .map(|expression| {
                     evaluate_window_values(environment, &source_columns, &filtered, expression)
                 })
-                .collect::<EngineResult<Vec<_>>>()?;
-            for (row_index, row) in filtered.iter().enumerate() {
-                environment.check_cancelled()?;
-                let mut context = relation_context(&source_columns, row, environment.parameters);
-                for (expression, values) in windows.iter().zip(&window_values) {
-                    context.bind_computed(expression, values[row_index].clone());
+                .collect::<EngineResult<Vec<_>>>();
+            match window_values {
+                Ok(window_values) => {
+                    for (row_index, row) in filtered.iter().enumerate() {
+                        environment.check_cancelled()?;
+                        let mut context = relation_context(
+                            &source_columns,
+                            row,
+                            environment.parameters,
+                            environment.outer_context.as_ref(),
+                        );
+                        for (expression, values) in windows.iter().zip(&window_values) {
+                            context.bind_computed(expression, values[row_index].clone());
+                        }
+                        prepare_projection_subqueries(
+                            environment,
+                            &mut context,
+                            &select.projection,
+                        )?;
+                        projected.push(project_row(
+                            &select.projection,
+                            &source_columns,
+                            row,
+                            &context,
+                        )?)?;
+                    }
                 }
-                prepare_projection_subqueries(environment, &mut context, &select.projection)?;
-                projected.push(project_row(
-                    &select.projection,
+                Err(error) if error.sqlstate == "54000" => project_partitioned_windows(
+                    environment,
+                    select,
                     &source_columns,
-                    row,
-                    &context,
-                )?)?;
+                    &RowStore::memory(filtered),
+                    &windows,
+                    &mut projected,
+                )?,
+                Err(error) => return Err(error),
             }
+        } else {
+            project_partitioned_windows(
+                environment,
+                select,
+                &source_columns,
+                &filtered,
+                &windows,
+                &mut projected,
+            )?;
         }
         projected.finish()?
     };
@@ -601,7 +823,95 @@ fn execute_select(
         columns,
         rows,
         estimated_rows,
+        hidden_columns: hidden_order_columns.len(),
     })
+}
+
+fn execute_count_star(
+    environment: &mut QueryEnvironment<'_>,
+    select: &SelectCore,
+) -> EngineResult<Option<Relation>> {
+    let Some(name) = count_star_table_name(select) else {
+        return Ok(None);
+    };
+    let [SelectItem::Expr { expression, alias }] = select.projection.as_slice() else {
+        unreachable!("COUNT(*) shape was already validated");
+    };
+    let Ok(table) = resolve_table(environment.catalog, environment.database_name, name) else {
+        return Ok(None);
+    };
+    environment
+        .transaction
+        .record_read(ReadRange::full_table(table.id))?;
+    let count = if let Some(count) = environment
+        .runtime
+        .visible_row_count(environment.transaction, table.id)
+    {
+        count
+    } else {
+        let mut count = 0_u64;
+        let cancellation = environment.cancellation;
+        environment.runtime.scan_batches(
+            environment.transaction,
+            table.id,
+            DEFAULT_QUERY_BATCH_ROWS,
+            |batch| {
+                check_query_cancellation(cancellation)?;
+                count =
+                    count
+                        .checked_add(u64::try_from(batch.len()).map_err(|_| {
+                            EngineError::new("22003", "COUNT result is out of range")
+                        })?)
+                        .ok_or_else(|| EngineError::new("22003", "COUNT result is out of range"))?;
+                Ok(())
+            },
+        )?;
+        count
+    };
+    let count = i64::try_from(count)
+        .map_err(|_| EngineError::new("22003", "COUNT result is out of range"))?;
+    Ok(Some(Relation {
+        columns: vec![RelationColumn {
+            output: OutputColumn {
+                name: alias
+                    .as_ref()
+                    .map_or_else(|| expression_name(expression), |alias| alias.value.clone()),
+                data_type: DataType::BigInt,
+                nullable: false,
+            },
+            qualifiers: Vec::new(),
+        }],
+        rows: RowStore::memory(vec![vec![Value::BigInt(count)]]),
+        estimated_rows: 1,
+        hidden_columns: 0,
+    }))
+}
+
+fn count_star_table_name(select: &SelectCore) -> Option<&QualifiedName> {
+    let ([SelectItem::Expr { expression, .. }], [TableRef::Table { name, .. }]) =
+        (select.projection.as_slice(), select.from.as_slice())
+    else {
+        return None;
+    };
+    let ExprKind::FunctionCall(function) = &expression.kind else {
+        return None;
+    };
+    (!select.distinct
+        && select.where_clause.is_none()
+        && select.group_by.is_empty()
+        && select.having.is_none()
+        && function_name(function) == "COUNT"
+        && !function.distinct
+        && function.filter.is_none()
+        && function.over.is_none()
+        && matches!(
+            function.args.as_slice(),
+            [Expr {
+                kind: ExprKind::Star,
+                ..
+            }]
+        ))
+    .then_some(name)
 }
 
 fn execute_select_source(
@@ -767,32 +1077,52 @@ fn secondary_index_candidate(
         .values()
         .filter(|index| index.state == IndexState::Ready)
     {
-        let mut values = HashMap::new();
-        collect_column_equalities(
-            &index.columns,
-            qualifier,
-            predicate,
-            parameters,
-            &mut values,
-        )?;
-        if !index
-            .columns
-            .iter()
-            .all(|column| values.contains_key(&column.to_uppercase()))
+        if index
+            .predicate
+            .as_ref()
+            .is_some_and(|required| !predicate_contains(predicate, required))
         {
             continue;
         }
-        let key_values = index
-            .columns
-            .iter()
-            .map(|column| {
-                let position = crate::engine::column_index(table, column)?;
-                let value = values
-                    .remove(&column.to_uppercase())
-                    .expect("complete secondary index key was checked");
-                crate::engine::coerce_value(value, &table.columns[position])
-            })
-            .collect::<EngineResult<Vec<_>>>()?;
+        let simple_columns = !index.columns.is_empty()
+            && (index.key_expressions.is_empty()
+                || index.columns.len() == index.key_expressions.len());
+        let key_values = if simple_columns {
+            let mut values = HashMap::new();
+            collect_column_equalities(
+                &index.columns,
+                qualifier,
+                predicate,
+                parameters,
+                &mut values,
+            )?;
+            if !index
+                .columns
+                .iter()
+                .all(|column| values.contains_key(&column.to_uppercase()))
+            {
+                continue;
+            }
+            index
+                .columns
+                .iter()
+                .map(|column| {
+                    let position = crate::engine::column_index(table, column)?;
+                    let value = values
+                        .remove(&column.to_uppercase())
+                        .expect("complete secondary index key was checked");
+                    crate::engine::coerce_value(value, &table.columns[position])
+                })
+                .collect::<EngineResult<Vec<_>>>()?
+        } else {
+            let Some(values) = expression_index_values(index, predicate, parameters)? else {
+                continue;
+            };
+            values
+        };
+        if key_values.iter().any(Value::is_null) {
+            continue;
+        }
         let key = serde_json::to_vec(&key_values)
             .map_err(|error| EngineError::new("XX001", format!("encode index lookup: {error}")))?;
         let estimated_rows = estimated_index_rows(table, index);
@@ -802,7 +1132,11 @@ fn secondary_index_candidate(
             key,
             estimated_rows,
             estimated_cost,
-            column_count: index.columns.len(),
+            column_count: if index.key_expressions.is_empty() {
+                index.columns.len()
+            } else {
+                index.key_expressions.len()
+            },
             unique: index.unique,
         });
     }
@@ -815,6 +1149,85 @@ fn secondary_index_candidate(
     }))
 }
 
+fn predicate_contains(predicate: &Expr, required: &Expr) -> bool {
+    if expression_signature(predicate) == expression_signature(required) {
+        return true;
+    }
+    matches!(
+        &predicate.kind,
+        ExprKind::Binary {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } if predicate_contains(left, required) || predicate_contains(right, required)
+    )
+}
+
+fn expression_index_values(
+    index: &crate::IndexCatalog,
+    predicate: &Expr,
+    parameters: &[Value],
+) -> EngineResult<Option<Vec<Value>>> {
+    let mut values = HashMap::<String, Value>::new();
+    collect_expression_equalities(predicate, parameters, &mut values)?;
+    let mut key = Vec::with_capacity(index.key_expressions.len());
+    for expression in &index.key_expressions {
+        let Some(value) = values.get(&expression_signature(expression)).cloned() else {
+            return Ok(None);
+        };
+        key.push(value);
+    }
+    Ok(Some(key))
+}
+
+fn collect_expression_equalities(
+    predicate: &Expr,
+    parameters: &[Value],
+    values: &mut HashMap<String, Value>,
+) -> EngineResult<()> {
+    let ExprKind::Binary { left, op, right } = &predicate.kind else {
+        return Ok(());
+    };
+    if *op == BinaryOperator::And {
+        collect_expression_equalities(left, parameters, values)?;
+        collect_expression_equalities(right, parameters, values)?;
+        return Ok(());
+    }
+    if *op != BinaryOperator::Equal {
+        return Ok(());
+    }
+    let context = EvalContext::with_parameters(parameters);
+    if let Ok(value) = context.evaluate(right) {
+        values.insert(expression_signature(left), value);
+    }
+    if let Ok(value) = context.evaluate(left) {
+        values.insert(expression_signature(right), value);
+    }
+    Ok(())
+}
+
+fn expression_signature(expression: &Expr) -> String {
+    fn remove_spans(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                object.remove("span");
+                for value in object.values_mut() {
+                    remove_spans(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    remove_spans(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(expression).expect("SQL expressions are serializable");
+    remove_spans(&mut value);
+    serde_json::to_string(&value).expect("normalized SQL expression is serializable")
+}
+
 fn estimated_index_rows(table: &TableCatalog, index: &crate::IndexCatalog) -> u64 {
     if index.unique {
         return 1;
@@ -822,6 +1235,9 @@ fn estimated_index_rows(table: &TableCatalog, index: &crate::IndexCatalog) -> u6
     let row_count = table.statistics.row_count.max(1);
     if table.statistics.analyzed_sequence == 0 {
         return 1;
+    }
+    if index.columns.is_empty() {
+        return row_count.div_ceil(10).max(1);
     }
     let distinct = index
         .columns
@@ -834,11 +1250,13 @@ fn estimated_index_rows(table: &TableCatalog, index: &crate::IndexCatalog) -> u6
     row_count.div_ceil(distinct.max(1))
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_grouped(
     environment: &mut QueryEnvironment<'_>,
     select: &SelectCore,
     source_columns: &[RelationColumn],
     filtered: &RowStore,
+    include_window_inputs: bool,
 ) -> EngineResult<RowStore> {
     let aggregate_expressions = aggregate_expressions(select);
     let mut groups = Vec::<StreamingGroup>::new();
@@ -855,7 +1273,12 @@ fn execute_grouped(
     filtered.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
         for row in batch {
             environment.check_cancelled()?;
-            let mut context = relation_context(source_columns, &row, environment.parameters);
+            let mut context = relation_context(
+                source_columns,
+                &row,
+                environment.parameters,
+                environment.outer_context.as_ref(),
+            );
             let mut key = Vec::with_capacity(select.group_by.len());
             for expression in &select.group_by {
                 prepare_subqueries(environment, &mut context, expression)?;
@@ -910,6 +1333,7 @@ fn execute_grouped(
             source_columns,
             &group.representative,
             environment.parameters,
+            environment.outer_context.as_ref(),
         );
         for (state, expression) in group.aggregates.into_iter().zip(&aggregate_expressions) {
             let value = state.finish(expression)?;
@@ -922,14 +1346,164 @@ fn execute_grouped(
             }
         }
         prepare_projection_subqueries(environment, &mut context, &select.projection)?;
-        result.push(project_row(
+        let mut row = project_grouped_row(
             &select.projection,
             source_columns,
             &group.representative,
             &context,
-        )?)?;
+        )?;
+        if include_window_inputs {
+            for expression in grouped_window_input_expressions(select) {
+                prepare_subqueries(environment, &mut context, &expression)?;
+                row.push(context.evaluate(&expression)?);
+            }
+        }
+        result.push(row)?;
     }
     result.finish()
+}
+
+fn project_grouped_row(
+    projection: &[SelectItem],
+    source: &[RelationColumn],
+    source_row: &Row,
+    context: &EvalContext<'_>,
+) -> EngineResult<Row> {
+    let mut row = Vec::new();
+    for item in projection {
+        match item {
+            SelectItem::Wildcard { qualifier, .. } => {
+                for (index, _) in wildcard_columns(source, qualifier.as_ref()) {
+                    row.push(source_row[index].clone());
+                }
+            }
+            SelectItem::Expr { expression, .. } if is_top_level_window(expression) => {
+                row.push(Value::Null);
+            }
+            SelectItem::Expr { expression, .. } if expression_has_window(expression) => {
+                return Err(EngineError::feature_not_supported(
+                    "grouped window expressions must be top-level projection items",
+                ));
+            }
+            SelectItem::Expr { expression, .. } => row.push(context.evaluate(expression)?),
+        }
+    }
+    Ok(row)
+}
+
+fn apply_grouped_windows(
+    environment: &mut QueryEnvironment<'_>,
+    columns: &[RelationColumn],
+    rows: &RowStore,
+    projection: &[SelectItem],
+    hidden_expressions: &[Expr],
+    public_column_count: usize,
+) -> EngineResult<RowStore> {
+    let windows = projection
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            SelectItem::Expr { expression, .. } if is_top_level_window(expression) => {
+                Some((index, expression))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut bindings = projection
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            SelectItem::Expr { expression, .. } if !expression_has_window(expression) => {
+                Some((expression.clone(), index))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    bindings.extend(
+        hidden_expressions
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, expression)| (expression, public_column_count + index)),
+    );
+    let previous_bindings = std::mem::replace(&mut environment.row_computed_bindings, bindings);
+    let result = (|| {
+        let mut values = windows
+            .iter()
+            .map(|(_, expression)| {
+                evaluate_partitioned_window_values(environment, columns, rows, expression)
+            })
+            .collect::<EngineResult<Vec<_>>>()?;
+        let mut output = RowStoreBuilder::default();
+        let mut row_index = 0_usize;
+        rows.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+            for mut row in batch {
+                environment.check_cancelled()?;
+                for ((column_index, _), values) in windows.iter().zip(&mut values) {
+                    let value = values
+                        .next(environment.cancellation)?
+                        .ok_or_else(|| EngineError::new("XX001", "window result is incomplete"))?;
+                    if value.row_index != row_index {
+                        return Err(EngineError::new(
+                            "XX001",
+                            "window result order does not match its grouped row",
+                        ));
+                    }
+                    row[*column_index] = value.value;
+                }
+                row.truncate(public_column_count);
+                output.push(row)?;
+                row_index = row_index.saturating_add(1);
+            }
+            Ok(())
+        })?;
+        for values in &mut values {
+            if values.next(environment.cancellation)?.is_some() {
+                return Err(EngineError::new(
+                    "XX001",
+                    "window result contains more rows than its grouped source",
+                ));
+            }
+        }
+        output.finish()
+    })();
+    environment.row_computed_bindings = previous_bindings;
+    result
+}
+
+fn grouped_window_input_expressions(select: &SelectCore) -> Vec<Expr> {
+    let mut expressions = select.group_by.clone();
+    expressions.extend(aggregate_expressions(select));
+    let group_signatures = select
+        .group_by
+        .iter()
+        .map(expression_signature)
+        .collect::<HashSet<_>>();
+    for window in window_expressions(select) {
+        collect_grouped_window_references(&window, &group_signatures, &mut expressions);
+    }
+    expressions.dedup();
+    expressions
+}
+
+fn collect_grouped_window_references(
+    expression: &Expr,
+    group_signatures: &HashSet<String>,
+    output: &mut Vec<Expr>,
+) {
+    walk_child_expressions(expression, |child| {
+        if group_signatures.contains(&expression_signature(child)) {
+            output.push(child.clone());
+        }
+        collect_grouped_window_references(child, group_signatures, output);
+    });
+}
+
+fn is_top_level_window(expression: &Expr) -> bool {
+    matches!(
+        &expression.kind,
+        ExprKind::FunctionCall(function) if function.over.is_some()
+    )
 }
 
 struct StreamingGroup {
@@ -970,7 +1544,12 @@ impl StreamingAggregate {
             return Err(EngineError::new("XX000", "aggregate expression is invalid"));
         };
         let name = function_name(function);
-        let mut context = relation_context(source, row, environment.parameters);
+        let mut context = relation_context(
+            source,
+            row,
+            environment.parameters,
+            environment.outer_context.as_ref(),
+        );
         if let Some(filter) = &function.filter {
             prepare_subqueries(environment, &mut context, filter)?;
             if context.evaluate(filter)?.as_predicate()? != Some(true) {
@@ -1101,21 +1680,38 @@ fn execute_from(
     environment: &mut QueryEnvironment<'_>,
     references: &[TableRef],
 ) -> EngineResult<Relation> {
-    let mut relation = Relation {
+    let empty = || Relation {
         columns: Vec::new(),
         rows: RowStore::memory(vec![Vec::new()]),
         estimated_rows: 1,
+        hidden_columns: 0,
     };
+    let mut references = references.iter();
+    let Some(first) = references.next() else {
+        return Ok(empty());
+    };
+    environment.check_cancelled()?;
+    let mut relation = execute_table_ref(environment, first)?;
     for reference in references {
         environment.check_cancelled()?;
-        let right = execute_table_ref(environment, reference)?;
-        relation = execute_join(
-            environment,
-            &relation,
-            JoinKind::Cross,
-            &right,
-            &JoinConstraint::None,
-        )?;
+        relation = if is_lateral_ref(reference) {
+            execute_lateral_join(
+                environment,
+                relation,
+                JoinKind::Cross,
+                reference,
+                &JoinConstraint::None,
+            )?
+        } else {
+            let right = execute_table_ref(environment, reference)?;
+            execute_join(
+                environment,
+                &relation,
+                JoinKind::Cross,
+                &right,
+                &JoinConstraint::None,
+            )?
+        };
     }
     Ok(relation)
 }
@@ -1134,9 +1730,9 @@ fn execute_table_ref(
             lateral,
             ..
         } => {
-            if *lateral {
+            if *lateral && environment.outer_context.is_none() {
                 return Err(EngineError::feature_not_supported(
-                    "correlated LATERAL subqueries",
+                    "LATERAL subquery without a left-hand source",
                 ));
             }
             let mut relation = execute_query(environment, query)?;
@@ -1158,6 +1754,9 @@ fn execute_table_ref(
                     ));
                 }
                 let mut context = EvalContext::with_parameters(environment.parameters);
+                if let Some(outer) = &environment.outer_context {
+                    context.inherit_bindings(outer);
+                }
                 let mut row = Vec::with_capacity(width);
                 for expression in expressions {
                     prepare_subqueries(environment, &mut context, expression)?;
@@ -1179,6 +1778,7 @@ fn execute_table_ref(
                     .collect(),
                 rows: RowStore::memory(values),
                 estimated_rows,
+                hidden_columns: 0,
             })
         }
         TableRef::Join {
@@ -1189,10 +1789,94 @@ fn execute_table_ref(
             ..
         } => {
             let left = execute_table_ref(environment, left)?;
-            let right = execute_table_ref(environment, right)?;
-            execute_join(environment, &left, *kind, &right, constraint)
+            if is_lateral_ref(right) {
+                execute_lateral_join(environment, left, *kind, right, constraint)
+            } else {
+                let right = execute_table_ref(environment, right)?;
+                execute_join(environment, &left, *kind, &right, constraint)
+            }
         }
     }
+}
+
+fn is_lateral_ref(reference: &TableRef) -> bool {
+    matches!(reference, TableRef::Subquery { lateral: true, .. })
+}
+
+fn execute_lateral_join(
+    environment: &mut QueryEnvironment<'_>,
+    left: Relation,
+    kind: JoinKind,
+    right_reference: &TableRef,
+    constraint: &JoinConstraint,
+) -> EngineResult<Relation> {
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        return Err(EngineError::feature_not_supported(
+            "RIGHT/FULL JOIN LATERAL",
+        ));
+    }
+    let left_columns = left.columns;
+    let left_estimated_rows = left.estimated_rows;
+    let mut columns = None;
+    let mut rows = RowStoreBuilder::default();
+    let mut saw_left = false;
+    left.rows
+        .for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+            for left_row in batch {
+                environment.check_cancelled()?;
+                saw_left = true;
+                let outer = relation_context(
+                    &left_columns,
+                    &left_row,
+                    environment.parameters,
+                    environment.outer_context.as_ref(),
+                );
+                let previous = environment.outer_context.replace(outer.outer_scope());
+                let right = execute_table_ref(environment, right_reference);
+                environment.outer_context = previous;
+                let right = right?;
+                let one_left = Relation {
+                    columns: left_columns.clone(),
+                    rows: RowStore::memory(vec![left_row]),
+                    estimated_rows: 1,
+                    hidden_columns: 0,
+                };
+                let joined = execute_join(environment, &one_left, kind, &right, constraint)?;
+                if columns.is_none() {
+                    columns = Some(joined.columns.clone());
+                }
+                joined
+                    .rows
+                    .for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+                        for row in batch {
+                            rows.push(row)?;
+                        }
+                        Ok(())
+                    })?;
+            }
+            Ok(())
+        })?;
+    if !saw_left {
+        let null_row = vec![Value::Null; left_columns.len()];
+        let outer = relation_context(
+            &left_columns,
+            &null_row,
+            environment.parameters,
+            environment.outer_context.as_ref(),
+        );
+        let previous = environment.outer_context.replace(outer.outer_scope());
+        let right = execute_table_ref(environment, right_reference);
+        environment.outer_context = previous;
+        let right = right?;
+        let using = join_columns(&left_columns, &right.columns, kind, constraint)?;
+        columns = Some(joined_columns(&left_columns, &right.columns, kind, &using));
+    }
+    Ok(Relation {
+        columns: columns.unwrap_or(left_columns),
+        rows: rows.finish()?,
+        estimated_rows: left_estimated_rows,
+        hidden_columns: 0,
+    })
 }
 
 fn execute_named_source(
@@ -1283,6 +1967,7 @@ fn table_relation_store(table: &TableCatalog, qualifier: &str, rows: RowStore) -
             .collect(),
         rows,
         estimated_rows,
+        hidden_columns: 0,
     }
 }
 
@@ -1308,6 +1993,7 @@ fn information_schema_relation(
                     .collect(),
             ),
             estimated_rows: u64::try_from(database.schemas.len()).unwrap_or(u64::MAX),
+            hidden_columns: 0,
         },
         "TABLES" => {
             let mut rows = Vec::new();
@@ -1336,6 +2022,7 @@ fn information_schema_relation(
                 ]),
                 rows: RowStore::memory(rows),
                 estimated_rows,
+                hidden_columns: 0,
             }
         }
         "COLUMNS" => {
@@ -1368,6 +2055,7 @@ fn information_schema_relation(
                 ]),
                 rows: RowStore::memory(rows),
                 estimated_rows,
+                hidden_columns: 0,
             }
         }
         _ => {
@@ -1448,8 +2136,12 @@ fn execute_join(
             let raw_columns = raw_join_columns(&left.columns, &right.columns);
             let condition_matches = match constraint {
                 JoinConstraint::On(expression) => {
-                    let mut context =
-                        relation_context(&raw_columns, &combined, environment.parameters);
+                    let mut context = relation_context(
+                        &raw_columns,
+                        &combined,
+                        environment.parameters,
+                        environment.outer_context.as_ref(),
+                    );
                     prepare_subqueries(environment, &mut context, expression)?;
                     context.evaluate(expression)?.as_predicate()? == Some(true)
                 }
@@ -1503,6 +2195,7 @@ fn execute_join(
         columns,
         rows: rows.finish()?,
         estimated_rows: estimate_join_rows(left, right, &using),
+        hidden_columns: 0,
     })
 }
 
@@ -1544,19 +2237,189 @@ fn execute_hash_join(
 ) -> EngineResult<Relation> {
     let widths = (left.columns.len(), right.columns.len());
     let rows = if left.estimated_rows <= right.estimated_rows {
-        let left_rows = left.rows.read_all_bounded("hash join build")?;
-        ensure_materialized_rows_budget("hash join build", &[&left_rows])?;
-        hash_join_with_left_build(cancellation, &left_rows, &right.rows, kind, using, widths)?
+        match left.rows.read_all_bounded("hash join build") {
+            Ok(left_rows) => {
+                ensure_materialized_rows_budget("hash join build", &[&left_rows])?;
+                match hash_join_with_left_build(
+                    cancellation,
+                    &left_rows,
+                    &right.rows,
+                    kind,
+                    using,
+                    widths,
+                ) {
+                    Ok(rows) => rows,
+                    Err(error) if error.sqlstate == "54000" => partitioned_hash_join(
+                        cancellation,
+                        &left.rows,
+                        &right.rows,
+                        kind,
+                        using,
+                        widths,
+                        true,
+                    )?,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.sqlstate == "54000" => partitioned_hash_join(
+                cancellation,
+                &left.rows,
+                &right.rows,
+                kind,
+                using,
+                widths,
+                true,
+            )?,
+            Err(error) => return Err(error),
+        }
     } else {
-        let right_rows = right.rows.read_all_bounded("hash join build")?;
-        ensure_materialized_rows_budget("hash join build", &[&right_rows])?;
-        hash_join_with_right_build(cancellation, &left.rows, &right_rows, kind, using, widths)?
+        match right.rows.read_all_bounded("hash join build") {
+            Ok(right_rows) => {
+                ensure_materialized_rows_budget("hash join build", &[&right_rows])?;
+                match hash_join_with_right_build(
+                    cancellation,
+                    &left.rows,
+                    &right_rows,
+                    kind,
+                    using,
+                    widths,
+                ) {
+                    Ok(rows) => rows,
+                    Err(error) if error.sqlstate == "54000" => partitioned_hash_join(
+                        cancellation,
+                        &left.rows,
+                        &right.rows,
+                        kind,
+                        using,
+                        widths,
+                        false,
+                    )?,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.sqlstate == "54000" => partitioned_hash_join(
+                cancellation,
+                &left.rows,
+                &right.rows,
+                kind,
+                using,
+                widths,
+                false,
+            )?,
+            Err(error) => return Err(error),
+        }
     };
     Ok(Relation {
         columns,
         rows,
         estimated_rows: estimate_join_rows(left, right, using),
+        hidden_columns: 0,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn partitioned_hash_join(
+    cancellation: Option<&AtomicBool>,
+    left_rows: &RowStore,
+    right_rows: &RowStore,
+    kind: JoinKind,
+    using: &[(usize, usize)],
+    widths: (usize, usize),
+    build_left: bool,
+) -> EngineResult<RowStore> {
+    let left_indexes = using.iter().map(|(left, _)| *left).collect::<Vec<_>>();
+    let right_indexes = using.iter().map(|(_, right)| *right).collect::<Vec<_>>();
+    let left_partitions = partition_join_rows(left_rows, &left_indexes, cancellation)?;
+    let right_partitions = partition_join_rows(right_rows, &right_indexes, cancellation)?;
+    let mut output = RowStoreBuilder::default();
+
+    for (left_partition, right_partition) in left_partitions.into_iter().zip(right_partitions) {
+        check_query_cancellation(cancellation)?;
+        let partition_output = if build_left {
+            let build_rows = left_partition
+                .read_all_with_memory_limit(
+                    "disk-partitioned hash join build",
+                    DEFAULT_QUERY_MEMORY_BYTES,
+                )
+                .map_err(hash_join_partition_error)?;
+            hash_join_with_left_build(
+                cancellation,
+                &build_rows,
+                &right_partition,
+                kind,
+                using,
+                widths,
+            )
+            .map_err(hash_join_partition_error)?
+        } else {
+            let build_rows = right_partition
+                .read_all_with_memory_limit(
+                    "disk-partitioned hash join build",
+                    DEFAULT_QUERY_MEMORY_BYTES,
+                )
+                .map_err(hash_join_partition_error)?;
+            hash_join_with_right_build(
+                cancellation,
+                &left_partition,
+                &build_rows,
+                kind,
+                using,
+                widths,
+            )
+            .map_err(hash_join_partition_error)?
+        };
+        partition_output.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+            for row in batch {
+                output.push(row)?;
+            }
+            Ok(())
+        })?;
+    }
+    output.finish()
+}
+
+fn partition_join_rows(
+    rows: &RowStore,
+    key_indexes: &[usize],
+    cancellation: Option<&AtomicBool>,
+) -> EngineResult<Vec<RowStore>> {
+    let partition_memory = (DEFAULT_QUERY_MEMORY_BYTES / HASH_JOIN_PARTITIONS).max(1);
+    let mut partitions = (0..HASH_JOIN_PARTITIONS)
+        .map(|_| RowStoreBuilder::with_memory_limit(partition_memory))
+        .collect::<Vec<_>>();
+    rows.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+        for row in batch {
+            check_query_cancellation(cancellation)?;
+            let partition = join_hash_key(&row, key_indexes.iter().copied())?
+                .map_or(0, |key| hash_join_partition(&key));
+            partitions[partition].push(row)?;
+        }
+        Ok(())
+    })?;
+    partitions
+        .into_iter()
+        .map(RowStoreBuilder::finish)
+        .collect()
+}
+
+fn hash_join_partition(key: &[u8]) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let partitions = u64::try_from(HASH_JOIN_PARTITIONS).expect("partition count fits in u64");
+    usize::try_from(hasher.finish() % partitions).expect("hash partition index fits in usize")
+}
+
+fn hash_join_partition_error(error: EngineError) -> EngineError {
+    if error.sqlstate == "54000" {
+        EngineError::new(
+            "54000",
+            format!(
+                "disk-partitioned hash join has a skewed build partition exceeding the {DEFAULT_QUERY_MEMORY_BYTES} byte query memory budget"
+            ),
+        )
+    } else {
+        error
+    }
 }
 
 fn hash_join_with_left_build(
@@ -1844,6 +2707,7 @@ fn execute_set_operation(
         columns: left.columns,
         rows,
         estimated_rows: left.estimated_rows.saturating_add(right.estimated_rows),
+        hidden_columns: 0,
     })
 }
 
@@ -2065,8 +2929,12 @@ fn apply_order_limit(
             .for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
                 for row in batch {
                     environment.check_cancelled()?;
-                    let mut context =
-                        relation_context(&relation.columns, &row, environment.parameters);
+                    let mut context = relation_context(
+                        &relation.columns,
+                        &row,
+                        environment.parameters,
+                        environment.outer_context.as_ref(),
+                    );
                     let mut values = Vec::with_capacity(query.order_by.len());
                     for order in &query.order_by {
                         prepare_subqueries(environment, &mut context, &order.expression)?;
@@ -2130,6 +2998,26 @@ fn apply_order_limit(
         .transpose()?
         .unwrap_or(usize::MAX);
     relation.rows = relation.rows.slice(offset, limit)?;
+    if relation.hidden_columns > 0 {
+        let public_width = relation
+            .columns
+            .len()
+            .checked_sub(relation.hidden_columns)
+            .ok_or_else(|| EngineError::new("XX001", "hidden query column count is invalid"))?;
+        let mut public_rows = RowStoreBuilder::default();
+        relation
+            .rows
+            .for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+                for mut row in batch {
+                    row.truncate(public_width);
+                    public_rows.push(row)?;
+                }
+                Ok(())
+            })?;
+        relation.rows = public_rows.finish()?;
+        relation.columns.truncate(public_width);
+        relation.hidden_columns = 0;
+    }
     Ok(relation)
 }
 
@@ -2183,6 +3071,47 @@ fn sort_records(records: &mut [SortRecord], orders: &[newerdb_sql::OrderByExpr])
     records.sort_by(|left, right| {
         compare_order_keys(&left.keys, &right.keys, orders).unwrap_or(Ordering::Equal)
     });
+}
+
+fn spill_window_result_run(records: &mut Vec<WindowResultRecord>) -> EngineResult<PathBuf> {
+    records.sort_by_key(|record| record.row_index);
+    let path = std::env::temp_dir().join(format!(
+        "newerdb-window-result-{}-{}.jsonl",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let result = (|| -> EngineResult<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|error| {
+            EngineError::new("58030", format!("create window result spill file: {error}"))
+        })?;
+        let mut writer = BufWriter::new(file);
+        for record in records.drain(..) {
+            serde_json::to_writer(&mut writer, &record).map_err(|error| {
+                EngineError::new("58030", format!("write window result spill row: {error}"))
+            })?;
+            writer.write_all(b"\n").map_err(|error| {
+                EngineError::new(
+                    "58030",
+                    format!("write window result spill delimiter: {error}"),
+                )
+            })?;
+        }
+        writer.flush().map_err(|error| {
+            EngineError::new("58030", format!("flush window result spill file: {error}"))
+        })
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
 }
 
 fn spill_sort_run(
@@ -2474,6 +3403,21 @@ fn read_spill_record(reader: &mut BufReader<File>) -> EngineResult<Option<SortRe
         .map_err(|error| EngineError::new("58030", format!("decode ORDER BY spill row: {error}")))
 }
 
+fn read_window_result_record(
+    reader: &mut BufReader<File>,
+) -> EngineResult<Option<WindowResultRecord>> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).map_err(|error| {
+        EngineError::new("58030", format!("read window result spill file: {error}"))
+    })? == 0
+    {
+        return Ok(None);
+    }
+    serde_json::from_str(&line).map(Some).map_err(|error| {
+        EngineError::new("58030", format!("decode window result spill row: {error}"))
+    })
+}
+
 fn read_distinct_record(reader: &mut BufReader<File>) -> EngineResult<Option<DistinctRecord>> {
     let mut line = String::new();
     if reader
@@ -2582,6 +3526,59 @@ fn projection_columns(
     Ok(columns)
 }
 
+fn hidden_order_columns(
+    order_by: &[newerdb_sql::OrderByExpr],
+    projected: &[RelationColumn],
+    source: &[RelationColumn],
+) -> Vec<(Expr, RelationColumn)> {
+    let mut seen = HashSet::new();
+    order_by
+        .iter()
+        .filter_map(|order| {
+            let ExprKind::QualifiedName(name) = &order.expression.kind else {
+                return None;
+            };
+            let [qualifier, column] = name.parts.as_slice() else {
+                return None;
+            };
+            let source_column = source
+                .iter()
+                .filter(|candidate| {
+                    candidate.output.name.eq_ignore_ascii_case(&column.value)
+                        && candidate.qualifiers.iter().any(|candidate_qualifier| {
+                            candidate_qualifier.eq_ignore_ascii_case(&qualifier.value)
+                        })
+                })
+                .collect::<Vec<_>>();
+            if source_column.len() != 1
+                || projected.iter().any(|candidate| {
+                    candidate.output.name.eq_ignore_ascii_case(&column.value)
+                        && candidate.qualifiers.iter().any(|candidate_qualifier| {
+                            candidate_qualifier.eq_ignore_ascii_case(&qualifier.value)
+                        })
+                })
+                || !seen.insert(expression_signature(&order.expression))
+            {
+                return None;
+            }
+            Some((order.expression.clone(), source_column[0].clone()))
+        })
+        .collect()
+}
+
+fn append_hidden_order_values<'a>(
+    environment: &mut QueryEnvironment<'a>,
+    context: &mut EvalContext<'a>,
+    hidden: &[(Expr, RelationColumn)],
+    row: &mut Row,
+) -> EngineResult<()> {
+    for (expression, _) in hidden {
+        prepare_subqueries(environment, context, expression)?;
+        row.push(context.evaluate(expression)?);
+    }
+    Ok(())
+}
+
 fn projected_expression_qualifiers(expression: &Expr, source: &[RelationColumn]) -> Vec<String> {
     let (name, qualifier) = match &expression.kind {
         ExprKind::Identifier(name) => (name.value.as_str(), None),
@@ -2657,8 +3654,9 @@ fn wildcard_columns<'a>(
 
 fn relation_context<'a>(
     columns: &[RelationColumn],
-    row: &'a Row,
+    row: &Row,
     parameters: &'a [Value],
+    outer: Option<&EvalContext<'a>>,
 ) -> EvalContext<'a> {
     let mut context = EvalContext::with_parameters(parameters);
     for (column, value) in columns.iter().zip(row) {
@@ -2666,6 +3664,9 @@ fn relation_context<'a>(
         for qualifier in &column.qualifiers {
             context.bind_qualified_only(qualifier, &column.output.name, value);
         }
+    }
+    if let Some(outer) = outer {
+        context.inherit_bindings(outer);
     }
     context
 }
@@ -2694,12 +3695,246 @@ fn collect_window_expressions(expression: &Expr, output: &mut Vec<Expr>) {
     });
 }
 
-fn evaluate_window_values(
+fn expression_has_window(expression: &Expr) -> bool {
+    if is_top_level_window(expression) {
+        return true;
+    }
+    let mut found = false;
+    walk_child_expressions(expression, |child| found |= expression_has_window(child));
+    found
+}
+
+fn project_partitioned_windows(
+    environment: &mut QueryEnvironment<'_>,
+    select: &SelectCore,
+    source: &[RelationColumn],
+    rows: &RowStore,
+    windows: &[Expr],
+    output: &mut RowStoreBuilder,
+) -> EngineResult<()> {
+    let mut values = windows
+        .iter()
+        .map(|expression| evaluate_partitioned_window_values(environment, source, rows, expression))
+        .collect::<EngineResult<Vec<_>>>()?;
+    let mut row_index = 0_usize;
+    rows.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+        for row in batch {
+            environment.check_cancelled()?;
+            let mut context = relation_context(
+                source,
+                &row,
+                environment.parameters,
+                environment.outer_context.as_ref(),
+            );
+            for (expression, values) in windows.iter().zip(&mut values) {
+                let value = values
+                    .next(environment.cancellation)?
+                    .ok_or_else(|| EngineError::new("XX001", "window result is incomplete"))?;
+                if value.row_index != row_index {
+                    return Err(EngineError::new(
+                        "XX001",
+                        "window result order does not match its source row",
+                    ));
+                }
+                context.bind_computed(expression, value.value);
+            }
+            prepare_projection_subqueries(environment, &mut context, &select.projection)?;
+            output.push(project_row(&select.projection, source, &row, &context)?)?;
+            row_index = row_index.saturating_add(1);
+        }
+        Ok(())
+    })?;
+    for values in &mut values {
+        if values.next(environment.cancellation)?.is_some() {
+            return Err(EngineError::new(
+                "XX001",
+                "window result contains more rows than its source",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_partitioned_window_values(
     environment: &mut QueryEnvironment<'_>,
     source: &[RelationColumn],
-    rows: &[Row],
+    rows: &RowStore,
     expression: &Expr,
-) -> EngineResult<Vec<Value>> {
+) -> EngineResult<WindowValueStore> {
+    let (function, window) = window_definition(expression)?;
+    let partitions = partition_window_rows(environment, source, rows, window)?;
+    let mut records = Vec::new();
+    let mut record_bytes = 0_usize;
+    let mut files = SpillFiles::default();
+
+    for partition in partitions {
+        environment.check_cancelled()?;
+        let encoded_rows = partition
+            .read_all_with_memory_limit("disk-partitioned window state", DEFAULT_QUERY_MEMORY_BYTES)
+            .map_err(window_partition_error)?;
+        let mut input = encoded_rows
+            .into_iter()
+            .map(decode_window_input)
+            .collect::<EngineResult<Vec<_>>>()?;
+        input.sort_by(|left, right| {
+            left.partition_key
+                .cmp(&right.partition_key)
+                .then_with(|| {
+                    compare_order_keys(&left.order_values, &right.order_values, &window.order_by)
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| left.row_index.cmp(&right.row_index))
+        });
+        let source_rows = input
+            .iter()
+            .map(|record| record.row.clone())
+            .collect::<Vec<_>>();
+        let mut start = 0_usize;
+        while start < input.len() {
+            let mut end = start + 1;
+            while end < input.len() && input[end].partition_key == input[start].partition_key {
+                end += 1;
+            }
+            let window_partition = (start..end)
+                .map(|index| (index, input[index].order_values.clone()))
+                .collect::<Vec<_>>();
+            for position in 0..window_partition.len() {
+                environment.check_cancelled()?;
+                let source_index = window_partition[position].0;
+                let result = WindowResultRecord {
+                    row_index: input[source_index].row_index,
+                    value: evaluate_window_partition(
+                        environment,
+                        source,
+                        &source_rows,
+                        &window_partition,
+                        position,
+                        expression,
+                        function,
+                    )?,
+                };
+                record_bytes = record_bytes.saturating_add(
+                    serde_json::to_vec(&result)
+                        .map_err(|error| {
+                            EngineError::new("XX001", format!("size window result row: {error}"))
+                        })?
+                        .len(),
+                );
+                records.push(result);
+                if record_bytes >= DEFAULT_QUERY_MEMORY_BYTES {
+                    files.0.push(spill_window_result_run(&mut records)?);
+                    record_bytes = 0;
+                }
+            }
+            start = end;
+        }
+    }
+    if !records.is_empty() {
+        files.0.push(spill_window_result_run(&mut records)?);
+    }
+    WindowValueStore::new(files)
+}
+
+fn partition_window_rows(
+    environment: &mut QueryEnvironment<'_>,
+    source: &[RelationColumn],
+    rows: &RowStore,
+    window: &WindowSpec,
+) -> EngineResult<Vec<RowStore>> {
+    let partition_memory = (DEFAULT_QUERY_MEMORY_BYTES / HASH_JOIN_PARTITIONS).max(1);
+    let mut partitions = (0..HASH_JOIN_PARTITIONS)
+        .map(|_| RowStoreBuilder::with_memory_limit(partition_memory))
+        .collect::<Vec<_>>();
+    let mut row_index = 0_usize;
+    rows.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+        for row in batch {
+            environment.check_cancelled()?;
+            let partition_key = row_key(&evaluate_expressions(
+                environment,
+                source,
+                &row,
+                &window.partition_by,
+            )?)?;
+            let order_values = window
+                .order_by
+                .iter()
+                .map(|order| evaluate_expression(environment, source, &row, &order.expression))
+                .collect::<EngineResult<Vec<_>>>()?;
+            let encoded_row_index = i64::try_from(row_index)
+                .map_err(|_| EngineError::new("54000", "window row index is out of range"))?;
+            let mut encoded = vec![
+                Value::BigInt(encoded_row_index),
+                Value::Binary(partition_key.clone()),
+                Value::Binary(serde_json::to_vec(&order_values).map_err(|error| {
+                    EngineError::new("XX001", format!("encode window order keys: {error}"))
+                })?),
+            ];
+            encoded.extend(row);
+            partitions[hash_join_partition(&partition_key)].push(encoded)?;
+            row_index = row_index.saturating_add(1);
+        }
+        Ok(())
+    })?;
+    partitions
+        .into_iter()
+        .map(RowStoreBuilder::finish)
+        .collect()
+}
+
+fn decode_window_input(mut encoded: Row) -> EngineResult<WindowInputRecord> {
+    if encoded.len() < 3 {
+        return Err(EngineError::new("XX001", "window spill row is malformed"));
+    }
+    let row = encoded.split_off(3);
+    let order_values = match encoded.pop() {
+        Some(Value::Binary(values)) => serde_json::from_slice(&values).map_err(|error| {
+            EngineError::new("XX001", format!("decode window order keys: {error}"))
+        })?,
+        _ => {
+            return Err(EngineError::new(
+                "XX001",
+                "window spill order key is malformed",
+            ));
+        }
+    };
+    let Some(Value::Binary(partition_key)) = encoded.pop() else {
+        return Err(EngineError::new(
+            "XX001",
+            "window spill partition key is malformed",
+        ));
+    };
+    let row_index = match encoded.pop() {
+        Some(Value::BigInt(index)) => usize::try_from(index)
+            .map_err(|_| EngineError::new("XX001", "window spill row index is invalid"))?,
+        _ => {
+            return Err(EngineError::new(
+                "XX001",
+                "window spill row index is malformed",
+            ));
+        }
+    };
+    Ok(WindowInputRecord {
+        row_index,
+        partition_key,
+        order_values,
+        row,
+    })
+}
+
+fn window_partition_error(error: EngineError) -> EngineError {
+    if error.sqlstate == "54000" {
+        EngineError::new(
+            "54000",
+            format!(
+                "disk-partitioned window has a skewed partition exceeding the {DEFAULT_QUERY_MEMORY_BYTES} byte query memory budget"
+            ),
+        )
+    } else {
+        error
+    }
+}
+
+fn window_definition(expression: &Expr) -> EngineResult<(&FunctionCall, &WindowSpec)> {
     let ExprKind::FunctionCall(function) = &expression.kind else {
         return Err(EngineError::new("XX000", "window expression is invalid"));
     };
@@ -2719,6 +3954,16 @@ fn evaluate_window_values(
             "only ROWS window frames are supported",
         ));
     }
+    Ok((function, window))
+}
+
+fn evaluate_window_values(
+    environment: &mut QueryEnvironment<'_>,
+    source: &[RelationColumn],
+    rows: &[Row],
+    expression: &Expr,
+) -> EngineResult<Vec<Value>> {
+    let (function, window) = window_definition(expression)?;
 
     let mut partitions = HashMap::<Vec<u8>, Vec<(usize, Vec<Value>)>>::new();
     let mut state_bytes = 0_usize;
@@ -2992,9 +4237,28 @@ fn evaluate_expression(
     row: &Row,
     expression: &Expr,
 ) -> EngineResult<Value> {
-    let mut context = relation_context(source, row, environment.parameters);
+    let mut context = evaluation_context(environment, source, row);
     prepare_subqueries(environment, &mut context, expression)?;
     context.evaluate(expression)
+}
+
+fn evaluation_context<'a>(
+    environment: &QueryEnvironment<'a>,
+    source: &[RelationColumn],
+    row: &Row,
+) -> EvalContext<'a> {
+    let mut context = relation_context(
+        source,
+        row,
+        environment.parameters,
+        environment.outer_context.as_ref(),
+    );
+    for (expression, index) in &environment.row_computed_bindings {
+        if let Some(value) = row.get(*index) {
+            context.bind_computed(expression, value.clone());
+        }
+    }
+    context
 }
 
 fn sql_row_equal(left: &[Value], right: &[Value]) -> bool {
@@ -3023,7 +4287,7 @@ fn evaluate_aggregate(
         && matches!(function.args[0].kind, ExprKind::Star);
     for row in rows {
         environment.check_cancelled()?;
-        let mut context = relation_context(source, row, environment.parameters);
+        let mut context = evaluation_context(environment, source, row);
         if let Some(filter) = &function.filter {
             prepare_subqueries(environment, &mut context, filter)?;
             if context.evaluate(filter)?.as_predicate()? != Some(true) {
@@ -3149,9 +4413,9 @@ fn incompatible_aggregate<T>() -> EngineResult<T> {
     ))
 }
 
-fn prepare_projection_subqueries(
-    environment: &mut QueryEnvironment<'_>,
-    context: &mut EvalContext<'_>,
+fn prepare_projection_subqueries<'a>(
+    environment: &mut QueryEnvironment<'a>,
+    context: &mut EvalContext<'a>,
     projection: &[SelectItem],
 ) -> EngineResult<()> {
     for item in projection {
@@ -3163,9 +4427,9 @@ fn prepare_projection_subqueries(
 }
 
 #[allow(clippy::too_many_lines)]
-fn prepare_subqueries(
-    environment: &mut QueryEnvironment<'_>,
-    context: &mut EvalContext<'_>,
+fn prepare_subqueries<'a>(
+    environment: &mut QueryEnvironment<'a>,
+    context: &mut EvalContext<'a>,
     expression: &Expr,
 ) -> EngineResult<()> {
     match &expression.kind {
@@ -3176,7 +4440,7 @@ fn prepare_subqueries(
         } => {
             prepare_subqueries(environment, context, candidate)?;
             let candidate = context.evaluate(candidate)?;
-            let relation = execute_query(environment, query)?;
+            let relation = execute_query_with_outer(environment, query, context)?;
             if relation.columns.len() != 1 {
                 return Err(EngineError::new(
                     "21000",
@@ -3206,11 +4470,13 @@ fn prepare_subqueries(
             context.bind_computed(expression, value);
         }
         ExprKind::Exists(query) => {
-            let exists = !execute_query(environment, query)?.rows.is_empty();
+            let exists = !execute_query_with_outer(environment, query, context)?
+                .rows
+                .is_empty();
             context.bind_computed(expression, Value::Boolean(exists));
         }
         ExprKind::Subquery(query) => {
-            let relation = execute_query(environment, query)?;
+            let relation = execute_query_with_outer(environment, query, context)?;
             let rows = relation.rows.into_vec_bounded("scalar subquery")?;
             if relation.columns.len() != 1 || rows.len() > 1 {
                 return Err(EngineError::new(
@@ -3300,9 +4566,20 @@ fn prepare_subqueries(
     Ok(())
 }
 
-fn prepare_frame_bound(
-    environment: &mut QueryEnvironment<'_>,
-    context: &mut EvalContext<'_>,
+fn execute_query_with_outer<'a>(
+    environment: &mut QueryEnvironment<'a>,
+    query: &Query,
+    context: &EvalContext<'a>,
+) -> EngineResult<Relation> {
+    let previous = environment.outer_context.replace(context.outer_scope());
+    let result = execute_query(environment, query);
+    environment.outer_context = previous;
+    result
+}
+
+fn prepare_frame_bound<'a>(
+    environment: &mut QueryEnvironment<'a>,
+    context: &mut EvalContext<'a>,
     bound: &FrameBound,
 ) -> EngineResult<()> {
     match bound {
@@ -3413,6 +4690,28 @@ fn walk_child_expressions<'a>(expression: &'a Expr, mut visit: impl FnMut(&'a Ex
             }
             if let Some(filter) = &function.filter {
                 visit(filter);
+            }
+            if let Some(window) = &function.over {
+                for expression in &window.partition_by {
+                    visit(expression);
+                }
+                for order in &window.order_by {
+                    visit(&order.expression);
+                }
+                if let Some(frame) = &window.frame {
+                    if let FrameBound::Preceding(Some(expression))
+                    | FrameBound::Following(Some(expression)) = &frame.start
+                    {
+                        visit(expression);
+                    }
+                    if let Some(
+                        FrameBound::Preceding(Some(expression))
+                        | FrameBound::Following(Some(expression)),
+                    ) = &frame.end
+                    {
+                        visit(expression);
+                    }
+                }
             }
         }
         ExprKind::Literal(_)
@@ -3950,6 +5249,116 @@ mod tests {
         rows
     }
 
+    fn spilled_join_fixture() -> EngineResult<(RowStore, RowStore)> {
+        let left = spilled_rows(vec![
+            vec![Value::BigInt(1), Value::String("left-a".to_owned())],
+            vec![Value::BigInt(1), Value::String("left-b".to_owned())],
+            vec![Value::Null, Value::String("left-null".to_owned())],
+            vec![Value::BigInt(2), Value::String("left-only".to_owned())],
+        ])?;
+        let right = spilled_rows(vec![
+            vec![Value::BigInt(1), Value::String("right-a".to_owned())],
+            vec![Value::BigInt(1), Value::String("right-b".to_owned())],
+            vec![Value::Null, Value::String("right-null".to_owned())],
+            vec![Value::BigInt(3), Value::String("right-only".to_owned())],
+        ])?;
+        Ok((left, right))
+    }
+
+    fn expected_full_partitioned_join_rows() -> Vec<Row> {
+        vec![
+            vec![
+                Value::BigInt(1),
+                Value::String("left-a".to_owned()),
+                Value::String("right-a".to_owned()),
+            ],
+            vec![
+                Value::BigInt(1),
+                Value::String("left-a".to_owned()),
+                Value::String("right-b".to_owned()),
+            ],
+            vec![
+                Value::BigInt(1),
+                Value::String("left-b".to_owned()),
+                Value::String("right-a".to_owned()),
+            ],
+            vec![
+                Value::BigInt(1),
+                Value::String("left-b".to_owned()),
+                Value::String("right-b".to_owned()),
+            ],
+            vec![
+                Value::BigInt(2),
+                Value::String("left-only".to_owned()),
+                Value::Null,
+            ],
+            vec![
+                Value::Null,
+                Value::String("left-null".to_owned()),
+                Value::Null,
+            ],
+            vec![
+                Value::BigInt(3),
+                Value::Null,
+                Value::String("right-only".to_owned()),
+            ],
+            vec![
+                Value::Null,
+                Value::Null,
+                Value::String("right-null".to_owned()),
+            ],
+        ]
+    }
+
+    fn expected_left_partitioned_join_rows() -> Vec<Row> {
+        vec![
+            vec![
+                Value::BigInt(1),
+                Value::String("left-a".to_owned()),
+                Value::String("right-a".to_owned()),
+            ],
+            vec![
+                Value::BigInt(1),
+                Value::String("left-a".to_owned()),
+                Value::String("right-b".to_owned()),
+            ],
+            vec![
+                Value::BigInt(1),
+                Value::String("left-b".to_owned()),
+                Value::String("right-a".to_owned()),
+            ],
+            vec![
+                Value::BigInt(1),
+                Value::String("left-b".to_owned()),
+                Value::String("right-b".to_owned()),
+            ],
+            vec![
+                Value::BigInt(2),
+                Value::String("left-only".to_owned()),
+                Value::Null,
+            ],
+            vec![
+                Value::Null,
+                Value::String("left-null".to_owned()),
+                Value::Null,
+            ],
+        ]
+    }
+
+    fn window_test_source_columns() -> Vec<RelationColumn> {
+        ["grp", "score", "label"]
+            .into_iter()
+            .map(|name| RelationColumn {
+                output: OutputColumn {
+                    name: name.to_owned(),
+                    data_type: DataType::BigInt,
+                    nullable: false,
+                },
+                qualifiers: Vec::new(),
+            })
+            .collect()
+    }
+
     #[test]
     fn hash_join_streams_spilled_probe_with_left_build() -> EngineResult<()> {
         let left_build = vec![
@@ -4087,6 +5496,139 @@ mod tests {
     }
 
     #[test]
+    fn partitioned_window_preserves_row_order_across_spilled_partitions() -> EngineResult<()> {
+        let statement = newerdb_sql::parse_one(
+            "SELECT ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score) AS rn FROM t",
+        )
+        .expect("window fixture should parse");
+        let newerdb_sql::StatementKind::Select(query) = statement.kind else {
+            panic!("window fixture should be a SELECT");
+        };
+        let select = match query.body {
+            QueryBody::Select(select) => select,
+            QueryBody::SetOperation { .. } => panic!("window fixture should be a simple SELECT"),
+        };
+        let window = match select.projection.as_slice() {
+            [SelectItem::Expr { expression, .. }] => expression.clone(),
+            _ => panic!("window fixture should have one expression"),
+        };
+        let source = window_test_source_columns();
+        let input = vec![
+            vec![Value::BigInt(1), Value::BigInt(30), Value::BigInt(301)],
+            vec![Value::BigInt(2), Value::BigInt(10), Value::BigInt(210)],
+            vec![Value::BigInt(1), Value::BigInt(10), Value::BigInt(101)],
+            vec![Value::BigInt(2), Value::BigInt(20), Value::BigInt(220)],
+        ];
+        let partition_a = hash_join_partition(
+            &join_hash_key(&input[0], std::iter::once(0))?.expect("partition key should encode"),
+        );
+        let partition_b = hash_join_partition(
+            &join_hash_key(&input[1], std::iter::once(0))?.expect("partition key should encode"),
+        );
+        assert_ne!(
+            partition_a, partition_b,
+            "fixture must exercise two partitions"
+        );
+        let rows = spilled_rows(input)?;
+        assert!(matches!(&rows, RowStore::Spilled(_)));
+        let owned_spill_paths = rows.owned_spill_paths();
+        assert!(!owned_spill_paths.is_empty());
+        let catalog = Catalog::default();
+        let runtime = DatabaseRuntime::default();
+        let mut transaction = runtime.begin(crate::IsolationLevel::ReadCommitted);
+        let mut environment = QueryEnvironment {
+            catalog: &catalog,
+            database_name: "NEWERDB",
+            runtime: &runtime,
+            transaction: &mut transaction,
+            parameters: &[],
+            cancellation: None,
+            view_stack: Vec::new(),
+            outer_context: None,
+            row_computed_bindings: Vec::new(),
+        };
+        let mut output = RowStoreBuilder::default();
+        project_partitioned_windows(
+            &mut environment,
+            &select,
+            &source,
+            &rows,
+            std::slice::from_ref(&window),
+            &mut output,
+        )?;
+        let actual = output
+            .finish()?
+            .into_vec_bounded("partitioned window test")?;
+        assert_eq!(
+            actual,
+            vec![
+                vec![Value::BigInt(2)],
+                vec![Value::BigInt(1)],
+                vec![Value::BigInt(1)],
+                vec![Value::BigInt(2)],
+            ]
+        );
+        drop(rows);
+        assert!(owned_spill_paths.iter().all(|path| !path.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_hash_join_spills_both_inputs_and_preserves_outer_join_semantics()
+    -> EngineResult<()> {
+        let (left, right) = spilled_join_fixture()?;
+        assert!(matches!(&left, RowStore::Spilled(_)));
+        assert!(matches!(&right, RowStore::Spilled(_)));
+        let using = [(0, 0)];
+
+        let full =
+            partitioned_hash_join(None, &left, &right, JoinKind::Full, &using, (2, 2), true)?
+                .into_vec_bounded("partitioned full hash join test")?;
+        assert_eq!(
+            sorted_rows(full),
+            sorted_rows(expected_full_partitioned_join_rows())
+        );
+
+        let left_join =
+            partitioned_hash_join(None, &left, &right, JoinKind::Left, &using, (2, 2), false)?
+                .into_vec_bounded("partitioned left hash join test")?;
+        assert_eq!(
+            sorted_rows(left_join),
+            sorted_rows(expected_left_partitioned_join_rows())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_hash_join_reports_single_key_skew_as_54000() -> EngineResult<()> {
+        let payload = "x".repeat(1_400);
+        let mut builder = RowStoreBuilder::default();
+        for _ in 0..54_000 {
+            builder.push(vec![Value::BigInt(1), Value::String(payload.clone())])?;
+        }
+        let left = builder.finish()?;
+        assert!(matches!(&left, RowStore::Spilled(_)));
+        let right = RowStore::memory(vec![vec![
+            Value::BigInt(1),
+            Value::String("right".to_owned()),
+        ]]);
+
+        let error = partitioned_hash_join(
+            None,
+            &left,
+            &right,
+            JoinKind::Inner,
+            &[(0, 0)],
+            (2, 2),
+            true,
+        )
+        .expect_err("a 54,000-row single-key partition should exceed the build budget");
+        assert_eq!(error.sqlstate, "54000");
+        assert!(error.message.contains("skewed build partition"));
+        Ok(())
+    }
+
+    #[test]
     fn canceled_spilled_hash_join_probe_returns_query_canceled() -> EngineResult<()> {
         let probe = spilled_rows(vec![vec![Value::BigInt(1)]])?;
         let canceled = AtomicBool::new(true);
@@ -4099,6 +5641,28 @@ mod tests {
             (1, 1),
         )
         .unwrap_err();
+        assert_eq!(error.sqlstate, "57014");
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_partitioned_hash_join_returns_query_canceled_and_cleans_inputs() -> EngineResult<()>
+    {
+        let left = spilled_rows(vec![vec![Value::BigInt(1)]])?;
+        let right = spilled_rows(vec![vec![Value::BigInt(1)]])?;
+        assert!(matches!(&left, RowStore::Spilled(_)));
+        assert!(matches!(&right, RowStore::Spilled(_)));
+        let canceled = AtomicBool::new(true);
+        let error = partitioned_hash_join(
+            Some(&canceled),
+            &left,
+            &right,
+            JoinKind::Inner,
+            &[(0, 0)],
+            (1, 1),
+            true,
+        )
+        .expect_err("canceled partitioning should stop before reading rows");
         assert_eq!(error.sqlstate, "57014");
         Ok(())
     }

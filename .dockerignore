@@ -1,0 +1,11 @@
+.git
+.github
+.workflow
+.target
+.target-cache
+target
+fuzz
+scripts
+crates/*/tests
+*.md
+.DS_Store

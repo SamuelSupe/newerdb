@@ -1629,27 +1629,11 @@ async fn unsupported_trigger_forms_are_rejected() {
     let error = execute(
         &engine,
         &mut session,
-        "CREATE TRIGGER statement_trigger AFTER INSERT ON trigger_rejections FOR EACH STATEMENT BEGIN ATOMIC END",
-    )
-    .await
-    .expect_err("statement triggers should be rejected");
-    assert_sqlstate(&error, "0A000");
-    let error = execute(
-        &engine,
-        &mut session,
         "CREATE TRIGGER after_set_new AFTER INSERT ON trigger_rejections FOR EACH ROW BEGIN ATOMIC SET NEW.note = 'not allowed'; END",
     )
     .await
     .expect_err("AFTER SET NEW should be rejected");
     assert_sqlstate(&error, "42601");
-    let error = execute(
-        &engine,
-        &mut session,
-        "CREATE TRIGGER returning_body AFTER INSERT ON trigger_rejections FOR EACH ROW BEGIN ATOMIC INSERT INTO trigger_rejections VALUES (NEW.id, 'body') RETURNING id; END",
-    )
-    .await
-    .expect_err("RETURNING in trigger body should be rejected");
-    assert_sqlstate(&error, "0A000");
 }
 
 #[tokio::test]
@@ -3236,6 +3220,142 @@ async fn grouped_aggregates_and_having_filter_groups() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn grouped_windows_use_group_aggregates_and_hidden_group_keys() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE grouped_window_sales (id BIGINT PRIMARY KEY, region TEXT, segment BIGINT, category TEXT, amount BIGINT)",
+    )
+    .await
+    .expect("grouped window table should succeed");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO grouped_window_sales VALUES (1, 'EAST', 2, 'A', 10), (2, 'EAST', 2, 'A', 20), (3, 'EAST', 1, 'B', 5), (4, 'WEST', 3, 'C', 8), (5, 'WEST', 1, 'D', 5), (6, 'WEST', 3, 'C', 2)",
+    )
+    .await
+    .expect("grouped window rows should insert");
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT category, SUM(amount) AS total, ROW_NUMBER() OVER (ORDER BY SUM(amount) DESC, category) AS rn, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM grouped_window_sales GROUP BY category ORDER BY category",
+            )
+            .await
+            .expect("grouped ranking windows should order by aggregate values"),
+        ),
+        vec![
+            vec![
+                Value::String("A".into()),
+                Value::BigInt(30),
+                Value::BigInt(1),
+                Value::BigInt(1),
+            ],
+            vec![
+                Value::String("B".into()),
+                Value::BigInt(5),
+                Value::BigInt(3),
+                Value::BigInt(3),
+            ],
+            vec![
+                Value::String("C".into()),
+                Value::BigInt(10),
+                Value::BigInt(2),
+                Value::BigInt(2),
+            ],
+            vec![
+                Value::String("D".into()),
+                Value::BigInt(5),
+                Value::BigInt(4),
+                Value::BigInt(3),
+            ],
+        ]
+    );
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT category, COUNT(*) AS group_count, ROW_NUMBER() OVER (PARTITION BY region ORDER BY segment) AS rn, RANK() OVER (PARTITION BY region ORDER BY segment) AS rnk FROM grouped_window_sales GROUP BY region, segment, category ORDER BY category",
+            )
+            .await
+            .expect("grouped windows should use group keys hidden from projection"),
+        ),
+        vec![
+            vec![
+                Value::String("A".into()),
+                Value::BigInt(2),
+                Value::BigInt(2),
+                Value::BigInt(2),
+            ],
+            vec![
+                Value::String("B".into()),
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(1),
+            ],
+            vec![
+                Value::String("C".into()),
+                Value::BigInt(2),
+                Value::BigInt(2),
+                Value::BigInt(2),
+            ],
+            vec![
+                Value::String("D".into()),
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(1),
+            ],
+        ]
+    );
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT category, COUNT(*) AS group_count, SUM(COUNT(*)) OVER () AS total_count FROM grouped_window_sales GROUP BY category ORDER BY category",
+            )
+            .await
+            .expect("window aggregate should consume the grouped COUNT"),
+        ),
+        vec![
+            vec![Value::String("A".into()), Value::BigInt(2), Value::BigInt(6)],
+            vec![Value::String("B".into()), Value::BigInt(1), Value::BigInt(6)],
+            vec![Value::String("C".into()), Value::BigInt(2), Value::BigInt(6)],
+            vec![Value::String("D".into()), Value::BigInt(1), Value::BigInt(6)],
+        ]
+    );
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC, id) AS rn FROM grouped_window_sales ORDER BY id",
+            )
+            .await
+            .expect("non-grouped windows should remain available"),
+        ),
+        vec![
+            vec![Value::BigInt(1), Value::BigInt(2)],
+            vec![Value::BigInt(2), Value::BigInt(1)],
+            vec![Value::BigInt(3), Value::BigInt(3)],
+            vec![Value::BigInt(4), Value::BigInt(1)],
+            vec![Value::BigInt(5), Value::BigInt(2)],
+            vec![Value::BigInt(6), Value::BigInt(3)],
+        ]
+    );
+}
+
+#[tokio::test]
 async fn set_operations_preserve_distinct_and_all_semantics() {
     let engine = new_engine();
     let mut session = open_session(&engine, 1, "NEWERDB").await;
@@ -3402,6 +3522,262 @@ async fn non_correlated_subqueries_support_in_exists_and_scalar_values() {
 }
 
 #[tokio::test]
+async fn update_from_uses_source_aliases_and_rejects_multiple_matches_atomically() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE update_from_target (id BIGINT PRIMARY KEY, note TEXT)",
+        "CREATE TABLE update_from_source (target_id BIGINT, note TEXT)",
+        "INSERT INTO update_from_target VALUES (1, 'old-one'), (2, 'old-two')",
+        "INSERT INTO update_from_source VALUES (1, 'new-one'), (2, 'new-two-a'), (2, 'new-two-b')",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "UPDATE update_from_target AS t SET note = s.note FROM update_from_source AS s WHERE t.id = 1 AND t.id = s.target_id",
+        )
+        .await
+        .expect("single-match UPDATE FROM should succeed"),
+        "UPDATE",
+        1,
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, note FROM update_from_target ORDER BY id",
+            )
+            .await
+            .expect("single-match UPDATE FROM result should be queryable"),
+        ),
+        vec![
+            vec![Value::BigInt(1), Value::String("new-one".into())],
+            vec![Value::BigInt(2), Value::String("old-two".into())],
+        ]
+    );
+
+    let error = execute(
+        &engine,
+        &mut session,
+        "UPDATE update_from_target AS t SET note = s.note FROM update_from_source AS s WHERE t.id = s.target_id",
+    )
+    .await
+    .expect_err("multiple source rows for one target should fail");
+    assert_sqlstate(&error, "21000");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, note FROM update_from_target ORDER BY id",
+            )
+            .await
+            .expect("failed UPDATE FROM should not leave partial changes"),
+        ),
+        vec![
+            vec![Value::BigInt(1), Value::String("new-one".into())],
+            vec![Value::BigInt(2), Value::String("old-two".into())],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn delete_using_deletes_each_target_once_for_duplicate_source_matches() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE delete_using_target (id BIGINT PRIMARY KEY, note TEXT)",
+        "CREATE TABLE delete_using_source (target_id BIGINT, marker TEXT)",
+        "INSERT INTO delete_using_target VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        "INSERT INTO delete_using_source VALUES (1, 'first'), (1, 'duplicate'), (3, 'third')",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "DELETE FROM delete_using_target AS t USING delete_using_source AS s WHERE t.id = s.target_id",
+        )
+        .await
+        .expect("DELETE USING should succeed for arbitrary source matches"),
+        "DELETE",
+        2,
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, note FROM delete_using_target ORDER BY id",
+            )
+            .await
+            .expect("DELETE USING result should be queryable"),
+        ),
+        vec![vec![Value::BigInt(2), Value::String("two".into())]]
+    );
+}
+
+#[tokio::test]
+async fn correlated_subqueries_reference_the_current_outer_row() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE correlated_customers (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE correlated_orders (id BIGINT PRIMARY KEY, customer_id BIGINT, amount BIGINT)",
+        "INSERT INTO correlated_customers VALUES (1), (2), (3)",
+        "INSERT INTO correlated_orders VALUES (10, 1, 25), (11, 1, 5), (12, 2, 8)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT c.id FROM correlated_customers AS c WHERE EXISTS (SELECT 1 FROM correlated_orders AS o WHERE o.customer_id = c.id AND o.amount >= 10) ORDER BY c.id",
+            )
+            .await
+            .expect("correlated EXISTS should succeed"),
+        ),
+        vec![vec![Value::BigInt(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT c.id FROM correlated_customers AS c WHERE c.id IN (SELECT o.customer_id FROM correlated_orders AS o WHERE o.customer_id = c.id AND o.amount >= 8) ORDER BY c.id",
+            )
+            .await
+            .expect("correlated IN should succeed"),
+        ),
+        vec![vec![Value::BigInt(1)], vec![Value::BigInt(2)]]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT c.id, (SELECT MAX(o.amount) FROM correlated_orders AS o WHERE o.customer_id = c.id) AS max_amount FROM correlated_customers AS c ORDER BY c.id",
+            )
+            .await
+            .expect("correlated scalar subquery should succeed"),
+        ),
+        vec![
+            vec![Value::BigInt(1), Value::BigInt(25)],
+            vec![Value::BigInt(2), Value::BigInt(8)],
+            vec![Value::BigInt(3), Value::Null],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT c.id, (SELECT id FROM correlated_orders WHERE customer_id = c.id ORDER BY id LIMIT 1) AS inner_id, (SELECT c.id FROM correlated_orders WHERE customer_id = c.id ORDER BY id LIMIT 1) AS outer_id FROM correlated_customers AS c ORDER BY c.id",
+            )
+            .await
+            .expect("correlated subqueries should let inner unqualified columns shadow outer ones"),
+        ),
+        vec![
+            vec![Value::BigInt(1), Value::BigInt(10), Value::BigInt(1)],
+            vec![Value::BigInt(2), Value::BigInt(12), Value::BigInt(2)],
+            vec![Value::BigInt(3), Value::Null, Value::Null],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn lateral_joins_evaluate_per_left_row_and_reject_right_and_full() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE lateral_left_rows (id BIGINT PRIMARY KEY, base BIGINT)",
+        "CREATE TABLE lateral_right_rows (id BIGINT, delta BIGINT)",
+        "INSERT INTO lateral_left_rows VALUES (1, 10), (2, 20)",
+        "INSERT INTO lateral_right_rows VALUES (1, 3), (1, 4), (2, 5)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    let expected_cross = vec![
+        vec![Value::BigInt(1), Value::BigInt(13)],
+        vec![Value::BigInt(1), Value::BigInt(14)],
+        vec![Value::BigInt(2), Value::BigInt(25)],
+    ];
+    for (join, description) in [
+        ("CROSS JOIN", "CROSS LATERAL"),
+        ("INNER JOIN", "INNER LATERAL"),
+    ] {
+        let constraint = if join == "CROSS JOIN" { "" } else { " ON TRUE" };
+        assert_eq!(
+            query_rows(
+                execute(
+                    &engine,
+                    &mut session,
+                    &format!(
+                        "SELECT l.id, x.value FROM lateral_left_rows AS l {join} LATERAL (SELECT r.delta + l.base AS value FROM lateral_right_rows AS r WHERE r.id = l.id ORDER BY r.delta) x{constraint} ORDER BY l.id, x.value"
+                    ),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{description} should succeed: {error}")),
+            ),
+            expected_cross,
+            "{description} should evaluate the subquery for each left row",
+        );
+    }
+
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT l.id, x.value FROM lateral_left_rows AS l LEFT JOIN LATERAL (SELECT r.delta + l.base AS value FROM lateral_right_rows AS r WHERE r.id = l.id AND r.delta = 5) x ON TRUE ORDER BY l.id",
+            )
+            .await
+            .expect("LEFT LATERAL should preserve an unmatched left row"),
+        ),
+        vec![
+            vec![Value::BigInt(1), Value::Null],
+            vec![Value::BigInt(2), Value::BigInt(25)],
+        ]
+    );
+
+    for join in ["RIGHT JOIN", "FULL JOIN"] {
+        let error = execute(
+            &engine,
+            &mut session,
+            &format!(
+                "SELECT l.id, x.value FROM lateral_left_rows AS l {join} LATERAL (SELECT r.delta AS value FROM lateral_right_rows AS r WHERE r.id = l.id) x ON TRUE"
+            ),
+        )
+        .await
+        .expect_err("RIGHT/FULL JOIN LATERAL should be unsupported");
+        assert_sqlstate(&error, "0A000");
+    }
+}
+
+#[tokio::test]
 async fn insert_select_copies_rows_and_returns_them() {
     let engine = new_engine();
     let mut session = open_session(&engine, 1, "NEWERDB").await;
@@ -3540,6 +3916,266 @@ async fn foreign_keys_reject_invalid_referenced_rows() {
     .await
     .expect_err("referenced parent key update should fail");
     assert_sqlstate(&error, "23503");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn foreign_key_referential_actions_cover_cascade_set_null_update_and_restrict() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE fk_action_delete_parents (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE fk_action_delete_children (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES fk_action_delete_parents(id) ON DELETE CASCADE)",
+        "INSERT INTO fk_action_delete_parents VALUES (1), (2)",
+        "INSERT INTO fk_action_delete_children VALUES (10, 1), (11, 1), (12, 2)",
+        "CREATE TABLE fk_action_null_parents (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE fk_action_null_children (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES fk_action_null_parents(id) ON DELETE SET NULL)",
+        "INSERT INTO fk_action_null_parents VALUES (1), (2)",
+        "INSERT INTO fk_action_null_children VALUES (20, 1), (21, 2)",
+        "CREATE TABLE fk_action_update_parents (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE fk_action_update_children (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES fk_action_update_parents(id) ON UPDATE CASCADE)",
+        "INSERT INTO fk_action_update_parents VALUES (1)",
+        "INSERT INTO fk_action_update_children VALUES (30, 1)",
+        "CREATE TABLE fk_action_restrict_parents (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE fk_action_restrict_children (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES fk_action_restrict_parents(id) ON DELETE RESTRICT ON UPDATE RESTRICT)",
+        "INSERT INTO fk_action_restrict_parents VALUES (1)",
+        "INSERT INTO fk_action_restrict_children VALUES (40, 1)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "DELETE FROM fk_action_delete_parents WHERE id = 1",
+        )
+        .await
+        .expect("ON DELETE CASCADE should remove matching children"),
+        "DELETE",
+        1,
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, parent_id FROM fk_action_delete_children ORDER BY id",
+            )
+            .await
+            .expect("cascade child rows should be queryable"),
+        ),
+        vec![vec![Value::BigInt(12), Value::BigInt(2)]]
+    );
+
+    execute(
+        &engine,
+        &mut session,
+        "DELETE FROM fk_action_null_parents WHERE id = 1",
+    )
+    .await
+    .expect("ON DELETE SET NULL should preserve matching children");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, parent_id FROM fk_action_null_children ORDER BY id",
+            )
+            .await
+            .expect("SET NULL child rows should be queryable"),
+        ),
+        vec![
+            vec![Value::BigInt(20), Value::Null],
+            vec![Value::BigInt(21), Value::BigInt(2)],
+        ]
+    );
+
+    execute(
+        &engine,
+        &mut session,
+        "UPDATE fk_action_update_parents SET id = 2 WHERE id = 1",
+    )
+    .await
+    .expect("ON UPDATE CASCADE should rewrite matching children");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, parent_id FROM fk_action_update_children",
+            )
+            .await
+            .expect("updated child row should be queryable"),
+        ),
+        vec![vec![Value::BigInt(30), Value::BigInt(2)]]
+    );
+
+    for statement in [
+        "DELETE FROM fk_action_restrict_parents WHERE id = 1",
+        "UPDATE fk_action_restrict_parents SET id = 2 WHERE id = 1",
+    ] {
+        let error = execute(&engine, &mut session, statement)
+            .await
+            .expect_err("RESTRICT should reject a referenced parent change");
+        assert_sqlstate(&error, "23503");
+    }
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, parent_id FROM fk_action_restrict_children",
+            )
+            .await
+            .expect("RESTRICT child row should remain intact"),
+        ),
+        vec![vec![Value::BigInt(40), Value::BigInt(1)]]
+    );
+}
+
+#[tokio::test]
+async fn self_referential_delete_cascade_removes_the_entire_hierarchy() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE fk_self_nodes (id BIGINT PRIMARY KEY, parent_id BIGINT, label TEXT, FOREIGN KEY (parent_id) REFERENCES fk_self_nodes(id) ON DELETE CASCADE)",
+    )
+    .await
+    .expect("self-referential cascade table should succeed");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO fk_self_nodes VALUES (1, NULL, 'root'), (2, 1, 'child'), (3, 2, 'grandchild'), (4, 1, 'sibling')",
+    )
+    .await
+    .expect("self-referential hierarchy should insert");
+
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "DELETE FROM fk_self_nodes WHERE id = 1",
+        )
+        .await
+        .expect("self-referential ON DELETE CASCADE should recurse"),
+        "DELETE",
+        1,
+    );
+    assert_eq!(
+        query_rows(
+            execute(&engine, &mut session, "SELECT id FROM fk_self_nodes")
+                .await
+                .expect("self-referential cascade result should be queryable"),
+        ),
+        Vec::<Row>::new()
+    );
+
+    for statement in [
+        "CREATE TABLE fk_self_same_cascade (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES fk_self_same_cascade(id) ON DELETE CASCADE)",
+        "INSERT INTO fk_self_same_cascade VALUES (1, 1)",
+        "CREATE TABLE fk_self_same_restrict (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES fk_self_same_restrict(id) ON DELETE RESTRICT)",
+        "INSERT INTO fk_self_same_restrict VALUES (1, 1)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "DELETE FROM fk_self_same_cascade WHERE id = 1",
+        )
+        .await
+        .expect("self-referential CASCADE should delete a same-row reference"),
+        "DELETE",
+        1,
+    );
+    assert_eq!(
+        query_rows(
+            execute(&engine, &mut session, "SELECT id FROM fk_self_same_cascade")
+                .await
+                .expect("same-row CASCADE result should be queryable"),
+        ),
+        Vec::<Row>::new()
+    );
+    let error = execute(
+        &engine,
+        &mut session,
+        "DELETE FROM fk_self_same_restrict WHERE id = 1",
+    )
+    .await
+    .expect_err("self-referential RESTRICT should reject a same-row reference");
+    assert_sqlstate(&error, "23503");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, parent_id FROM fk_self_same_restrict"
+            )
+            .await
+            .expect("same-row RESTRICT result should be queryable"),
+        ),
+        vec![vec![Value::BigInt(1), Value::BigInt(1)]]
+    );
+}
+
+#[tokio::test]
+async fn set_null_on_not_null_foreign_key_fails_without_partial_delete() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE fk_set_null_required_parents (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE fk_set_null_required_children (id BIGINT PRIMARY KEY, parent_id BIGINT NOT NULL, FOREIGN KEY (parent_id) REFERENCES fk_set_null_required_parents(id) ON DELETE SET NULL)",
+        "INSERT INTO fk_set_null_required_parents VALUES (1)",
+        "INSERT INTO fk_set_null_required_children VALUES (50, 1)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    let error = execute(
+        &engine,
+        &mut session,
+        "DELETE FROM fk_set_null_required_parents WHERE id = 1",
+    )
+    .await
+    .expect_err("SET NULL must reject a NOT NULL child column");
+    assert_sqlstate(&error, "23502");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM fk_set_null_required_parents",
+            )
+            .await
+            .expect("failed SET NULL delete should preserve the parent"),
+        ),
+        vec![vec![Value::BigInt(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id, parent_id FROM fk_set_null_required_children",
+            )
+            .await
+            .expect("failed SET NULL delete should preserve the child"),
+        ),
+        vec![vec![Value::BigInt(50), Value::BigInt(1)]]
+    );
 }
 
 #[tokio::test]
@@ -4710,4 +5346,560 @@ async fn information_schema_builtin_views_support_table_aliases() {
     )
     .await
     .expect("qualified columns from an information schema alias should resolve");
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn transactional_ddl_rollback_commit_and_catalog_conflicts_are_isolated() {
+    let engine = new_engine();
+    let mut setup = open_session(&engine, 1, "NEWERDB").await;
+    let mut writer = open_session(&engine, 2, "NEWERDB").await;
+    let mut observer = open_session(&engine, 3, "NEWERDB").await;
+
+    execute(&engine, &mut setup, "CREATE TABLE tx_ddl_audit (id BIGINT)")
+        .await
+        .expect("trigger audit table should succeed");
+
+    execute(&engine, &mut writer, "BEGIN")
+        .await
+        .expect("transactional DDL transaction should begin");
+    for statement in [
+        "CREATE TABLE tx_rollback_rows (id BIGINT PRIMARY KEY, note TEXT)",
+        "ALTER TABLE tx_rollback_rows ADD COLUMN extra TEXT",
+        "CREATE VIEW tx_rollback_view AS SELECT id, extra FROM tx_rollback_rows",
+        "CREATE TRIGGER tx_rollback_trigger AFTER INSERT ON tx_rollback_rows FOR EACH ROW BEGIN ATOMIC INSERT INTO tx_ddl_audit VALUES (NEW.id); END",
+    ] {
+        execute(&engine, &mut writer, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should stage: {error}"));
+    }
+    let error = execute(
+        &engine,
+        &mut observer,
+        "SELECT id, extra FROM tx_rollback_rows",
+    )
+    .await
+    .expect_err("staged table must stay invisible to another session");
+    assert_sqlstate(&error, "42P01");
+    let error = execute(&engine, &mut observer, "SELECT id FROM tx_rollback_view")
+        .await
+        .expect_err("staged view must stay invisible to another session");
+    assert_sqlstate(&error, "42P01");
+
+    execute(&engine, &mut writer, "ROLLBACK")
+        .await
+        .expect("transactional DDL rollback should succeed");
+    let catalog = engine.catalog_snapshot().await;
+    let public = &catalog
+        .database("NEWERDB")
+        .expect("default database should exist")
+        .schemas["PUBLIC"];
+    assert!(!public.tables.contains_key("TX_ROLLBACK_ROWS"));
+    assert!(!public.views.contains_key("TX_ROLLBACK_VIEW"));
+
+    execute(&engine, &mut writer, "BEGIN")
+        .await
+        .expect("commit transaction should begin");
+    for statement in [
+        "CREATE TABLE tx_commit_rows (id BIGINT PRIMARY KEY, note TEXT)",
+        "ALTER TABLE tx_commit_rows ADD COLUMN extra TEXT",
+        "CREATE VIEW tx_commit_view AS SELECT id, extra FROM tx_commit_rows",
+        "CREATE TRIGGER tx_commit_trigger AFTER INSERT ON tx_commit_rows FOR EACH ROW BEGIN ATOMIC INSERT INTO tx_ddl_audit VALUES (NEW.id); END",
+    ] {
+        execute(&engine, &mut writer, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should stage: {error}"));
+    }
+    let error = execute(
+        &engine,
+        &mut observer,
+        "SELECT id, extra FROM tx_commit_rows",
+    )
+    .await
+    .expect_err("uncommitted table must stay invisible");
+    assert_sqlstate(&error, "42P01");
+    execute(&engine, &mut writer, "COMMIT")
+        .await
+        .expect("transactional DDL commit should succeed");
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut observer,
+                "SELECT id, extra FROM tx_commit_rows",
+            )
+            .await
+            .expect("committed table should become visible"),
+        ),
+        Vec::<Row>::new()
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut observer,
+                "SELECT id, extra FROM tx_commit_view"
+            )
+            .await
+            .expect("committed view should become visible"),
+        ),
+        Vec::<Row>::new()
+    );
+    execute(
+        &engine,
+        &mut observer,
+        "INSERT INTO tx_commit_rows (id, note) VALUES (7, 'committed')",
+    )
+    .await
+    .expect("committed trigger target should accept a row");
+    assert_eq!(
+        query_rows(
+            execute(&engine, &mut observer, "SELECT id FROM tx_ddl_audit")
+                .await
+                .expect("committed trigger should fire"),
+        ),
+        vec![vec![Value::BigInt(7)]]
+    );
+
+    let mut first = open_session(&engine, 4, "NEWERDB").await;
+    let mut second = open_session(&engine, 5, "NEWERDB").await;
+    execute(&engine, &mut first, "BEGIN")
+        .await
+        .expect("first catalog transaction should begin");
+    execute(&engine, &mut second, "BEGIN")
+        .await
+        .expect("second catalog transaction should begin");
+    execute(
+        &engine,
+        &mut first,
+        "CREATE TABLE tx_catalog_first (id BIGINT PRIMARY KEY)",
+    )
+    .await
+    .expect("first DDL should stage");
+    execute(
+        &engine,
+        &mut second,
+        "CREATE TABLE tx_catalog_second (id BIGINT PRIMARY KEY)",
+    )
+    .await
+    .expect("second DDL should stage");
+    execute(&engine, &mut first, "COMMIT")
+        .await
+        .expect("first catalog commit should succeed");
+    let error = execute(&engine, &mut second, "COMMIT")
+        .await
+        .expect_err("stale catalog commit must fail with serialization failure");
+    assert_sqlstate(&error, "40001");
+    let catalog = engine.catalog_snapshot().await;
+    let public = &catalog
+        .database("NEWERDB")
+        .expect("default database should exist")
+        .schemas["PUBLIC"];
+    assert!(public.tables.contains_key("TX_CATALOG_FIRST"));
+    assert!(!public.tables.contains_key("TX_CATALOG_SECOND"));
+}
+
+#[tokio::test]
+async fn transactional_ddl_and_dml_mixing_reports_active_transaction_error() {
+    let engine = new_engine();
+    let mut setup = open_session(&engine, 1, "NEWERDB").await;
+    let mut session = open_session(&engine, 2, "NEWERDB").await;
+
+    execute(
+        &engine,
+        &mut setup,
+        "CREATE TABLE tx_mix_base (id BIGINT PRIMARY KEY, note TEXT)",
+    )
+    .await
+    .expect("base table should succeed");
+
+    execute(&engine, &mut session, "BEGIN")
+        .await
+        .expect("DDL-first transaction should begin");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE tx_mix_ddl_first (id BIGINT PRIMARY KEY)",
+    )
+    .await
+    .expect("DDL should stage before DML");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO tx_mix_ddl_first VALUES (1)",
+    )
+    .await
+    .expect_err("DML after transactional DDL must be rejected");
+    assert_sqlstate(&error, "25001");
+    execute(&engine, &mut session, "ROLLBACK")
+        .await
+        .expect("rollback should clear the failed DDL-first transaction");
+
+    execute(&engine, &mut session, "BEGIN")
+        .await
+        .expect("DML-first transaction should begin");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO tx_mix_base VALUES (1, 'staged')",
+    )
+    .await
+    .expect("DML should stage before DDL");
+    let error = execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE tx_mix_ddl_second (id BIGINT PRIMARY KEY)",
+    )
+    .await
+    .expect_err("DDL after data mutation must be rejected");
+    assert_sqlstate(&error, "25001");
+    execute(&engine, &mut session, "ROLLBACK")
+        .await
+        .expect("rollback should clear the failed DML-first transaction");
+    assert_eq!(
+        query_rows(
+            execute(&engine, &mut setup, "SELECT id, note FROM tx_mix_base")
+                .await
+                .expect("rolled-back DML should not remain"),
+        ),
+        Vec::<Row>::new()
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn rename_column_updates_constraints_indexes_and_rejects_dependencies() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE rename_sync_parent (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE rename_sync_child (id BIGINT PRIMARY KEY, code TEXT UNIQUE, parent_id BIGINT, state TEXT CHECK (state <> 'bad'), CONSTRAINT rename_sync_fk FOREIGN KEY (parent_id) REFERENCES rename_sync_parent(id))",
+        "CREATE INDEX rename_sync_code_idx ON rename_sync_child (code)",
+        "CREATE TABLE rename_sync_audit (id BIGINT)",
+        "CREATE VIEW rename_sync_view AS SELECT code FROM rename_sync_child",
+        "CREATE TRIGGER rename_sync_trigger AFTER INSERT ON rename_sync_child FOR EACH ROW BEGIN ATOMIC INSERT INTO rename_sync_audit VALUES (NEW.id); END",
+        "INSERT INTO rename_sync_parent VALUES (1)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    let error = execute(
+        &engine,
+        &mut session,
+        "ALTER TABLE rename_sync_child RENAME COLUMN code TO display_code",
+    )
+    .await
+    .expect_err("a dependent view or trigger must block column rename");
+    assert_sqlstate(&error, "2BP01");
+    execute(&engine, &mut session, "DROP TRIGGER rename_sync_trigger")
+        .await
+        .expect("dependent trigger should be droppable");
+    let error = execute(
+        &engine,
+        &mut session,
+        "ALTER TABLE rename_sync_child RENAME COLUMN code TO display_code",
+    )
+    .await
+    .expect_err("a dependent view must still block column rename");
+    assert_sqlstate(&error, "2BP01");
+    execute(&engine, &mut session, "DROP VIEW rename_sync_view")
+        .await
+        .expect("dependent view should be droppable");
+
+    for statement in [
+        "ALTER TABLE rename_sync_child RENAME COLUMN id TO child_id",
+        "ALTER TABLE rename_sync_child RENAME COLUMN code TO display_code",
+        "ALTER TABLE rename_sync_child RENAME COLUMN parent_id TO parent_ref",
+        "ALTER TABLE rename_sync_child RENAME COLUMN state TO status",
+        "ALTER TABLE rename_sync_parent RENAME COLUMN id TO parent_id",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    let catalog = engine.catalog_snapshot().await;
+    let public = &catalog
+        .database("NEWERDB")
+        .expect("default database should exist")
+        .schemas["PUBLIC"];
+    let child = &public.tables["RENAME_SYNC_CHILD"];
+    assert_eq!(child.primary_key, vec!["CHILD_ID"]);
+    assert!(
+        child
+            .unique_constraints
+            .iter()
+            .any(|columns| columns == &["DISPLAY_CODE"])
+    );
+    assert_eq!(
+        child.indexes["RENAME_SYNC_CODE_IDX"].columns,
+        vec!["DISPLAY_CODE"]
+    );
+    assert_eq!(child.foreign_keys[0].columns, vec!["PARENT_REF"]);
+    assert_eq!(child.foreign_keys[0].referenced_columns, vec!["PARENT_ID"]);
+
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO rename_sync_child (child_id, display_code, parent_ref, status) VALUES (1, 'first', 1, 'bad')",
+    )
+    .await
+    .expect_err("renamed CHECK expression must still reject invalid values");
+    assert_sqlstate(&error, "23514");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO rename_sync_child (child_id, display_code, parent_ref, status) VALUES (1, 'first', 1, 'good')",
+    )
+    .await
+    .expect("valid renamed row should insert");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO rename_sync_child (child_id, display_code, parent_ref, status) VALUES (2, 'first', 1, 'good')",
+    )
+    .await
+    .expect_err("renamed UNIQUE constraint must still reject duplicates");
+    assert_sqlstate(&error, "23505");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO rename_sync_child (child_id, display_code, parent_ref, status) VALUES (3, 'third', 999, 'good')",
+    )
+    .await
+    .expect_err("renamed FK must still reject missing parents");
+    assert_sqlstate(&error, "23503");
+}
+
+#[tokio::test]
+async fn alter_table_adds_and_drops_named_constraints() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE alter_constraint_parent (id BIGINT PRIMARY KEY)",
+        "INSERT INTO alter_constraint_parent VALUES (1)",
+        "CREATE TABLE alter_constraint_child (id BIGINT PRIMARY KEY, code TEXT, parent_id BIGINT, marker BIGINT)",
+        "INSERT INTO alter_constraint_child VALUES (1, 'seed', 1, 1)",
+        "ALTER TABLE alter_constraint_child ADD CONSTRAINT alter_child_code_unique UNIQUE (code)",
+        "ALTER TABLE alter_constraint_child ADD CONSTRAINT alter_child_marker_check CHECK (marker > 0)",
+        "ALTER TABLE alter_constraint_child ADD CONSTRAINT alter_child_parent_fk FOREIGN KEY (parent_id) REFERENCES alter_constraint_parent(id)",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO alter_constraint_child VALUES (2, 'seed', 1, 1)",
+    )
+    .await
+    .expect_err("ALTER ADD UNIQUE must reject duplicates");
+    assert_sqlstate(&error, "23505");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO alter_constraint_child VALUES (2, 'second', 1, -1)",
+    )
+    .await
+    .expect_err("ALTER ADD CHECK must reject false values");
+    assert_sqlstate(&error, "23514");
+    let error = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO alter_constraint_child VALUES (2, 'second', 999, 1)",
+    )
+    .await
+    .expect_err("ALTER ADD FOREIGN KEY must reject missing parents");
+    assert_sqlstate(&error, "23503");
+
+    execute(
+        &engine,
+        &mut session,
+        "ALTER TABLE alter_constraint_child DROP CONSTRAINT alter_child_parent_fk",
+    )
+    .await
+    .expect("named foreign key should be droppable");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO alter_constraint_child VALUES (2, 'second', 999, 1)",
+    )
+    .await
+    .expect("dropping the named foreign key should remove its enforcement");
+    let catalog = engine.catalog_snapshot().await;
+    assert!(
+        catalog
+            .database("NEWERDB")
+            .expect("default database should exist")
+            .schemas["PUBLIC"]
+            .tables["ALTER_CONSTRAINT_CHILD"]
+            .foreign_keys
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn statement_triggers_run_once_per_statement_and_discard_body_returning() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    for statement in [
+        "CREATE TABLE statement_trigger_rows (id BIGINT PRIMARY KEY, note TEXT)",
+        "CREATE TABLE statement_trigger_audit (event TEXT)",
+        "CREATE TABLE statement_returning_audit (id BIGINT)",
+        "CREATE TRIGGER statement_audit AFTER INSERT OR UPDATE OR DELETE ON statement_trigger_rows FOR EACH STATEMENT BEGIN ATOMIC INSERT INTO statement_trigger_audit VALUES ('statement'); END",
+        "CREATE TRIGGER row_returning AFTER INSERT ON statement_trigger_rows FOR EACH ROW BEGIN ATOMIC INSERT INTO statement_returning_audit VALUES (NEW.id) RETURNING id; END",
+    ] {
+        execute(&engine, &mut session, statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement} should succeed: {error}"));
+    }
+
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "INSERT INTO statement_trigger_rows VALUES (1, 'one'), (2, 'two')",
+        )
+        .await
+        .expect("multi-row INSERT should succeed"),
+        "INSERT",
+        2,
+    );
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "UPDATE statement_trigger_rows SET note = 'updated' WHERE id >= 1",
+        )
+        .await
+        .expect("multi-row UPDATE should succeed"),
+        "UPDATE",
+        2,
+    );
+    assert_command(
+        execute(
+            &engine,
+            &mut session,
+            "DELETE FROM statement_trigger_rows WHERE id >= 1",
+        )
+        .await
+        .expect("multi-row DELETE should succeed"),
+        "DELETE",
+        2,
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT event FROM statement_trigger_audit",
+            )
+            .await
+            .expect("statement trigger audit should be queryable"),
+        ),
+        vec![
+            vec![Value::String("statement".into())],
+            vec![Value::String("statement".into())],
+            vec![Value::String("statement".into())],
+        ]
+    );
+
+    let returned = execute(
+        &engine,
+        &mut session,
+        "INSERT INTO statement_trigger_rows VALUES (3, 'returned') RETURNING id",
+    )
+    .await
+    .expect("outer RETURNING should remain query-shaped");
+    assert_eq!(query_rows(returned), vec![vec![Value::BigInt(3)]]);
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM statement_returning_audit",
+            )
+            .await
+            .expect("trigger body RETURNING result should be discarded"),
+        ),
+        vec![
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)],
+            vec![Value::BigInt(3)],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrently_created_index_is_building_until_maintenance_and_queries_correctly() {
+    let engine = new_engine();
+    let mut session = open_session(&engine, 1, "NEWERDB").await;
+
+    execute(
+        &engine,
+        &mut session,
+        "CREATE TABLE concurrent_index_rows (id BIGINT PRIMARY KEY, token TEXT)",
+    )
+    .await
+    .expect("concurrent-index table should succeed");
+    execute(
+        &engine,
+        &mut session,
+        "INSERT INTO concurrent_index_rows VALUES (1, 'same'), (2, 'other'), (3, 'same')",
+    )
+    .await
+    .expect("concurrent-index rows should insert");
+    execute(
+        &engine,
+        &mut session,
+        "CREATE INDEX CONCURRENTLY concurrent_index_token ON concurrent_index_rows (token)",
+    )
+    .await
+    .expect("CREATE INDEX CONCURRENTLY should return before finalization");
+    let catalog = engine.catalog_snapshot().await;
+    assert_eq!(
+        catalog
+            .database("NEWERDB")
+            .expect("default database should exist")
+            .schemas["PUBLIC"]
+            .tables["CONCURRENT_INDEX_ROWS"]
+            .indexes["CONCURRENT_INDEX_TOKEN"]
+            .state,
+        IndexState::Building
+    );
+
+    engine
+        .maintain_pending_indexes()
+        .await
+        .expect("pending index maintenance should finish the build");
+    let catalog = engine.catalog_snapshot().await;
+    assert_eq!(
+        catalog
+            .database("NEWERDB")
+            .expect("default database should exist")
+            .schemas["PUBLIC"]
+            .tables["CONCURRENT_INDEX_ROWS"]
+            .indexes["CONCURRENT_INDEX_TOKEN"]
+            .state,
+        IndexState::Ready
+    );
+    assert_eq!(
+        query_rows(
+            execute(
+                &engine,
+                &mut session,
+                "SELECT id FROM concurrent_index_rows WHERE token = 'same' ORDER BY id",
+            )
+            .await
+            .expect("query after index maintenance should succeed"),
+        ),
+        vec![vec![Value::BigInt(1)], vec![Value::BigInt(3)]]
+    );
 }

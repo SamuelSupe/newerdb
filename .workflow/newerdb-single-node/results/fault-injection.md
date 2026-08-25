@@ -12,13 +12,13 @@ Commands:
 
 ```text
 docker run --rm --name newerdb-fault-test \
-  -v "$PWD:/workspace" -v /Users/livesite/.cargo/registry:/usr/local/cargo/registry \
-  -v /Users/livesite/.cargo/git:/usr/local/cargo/git -w /workspace \
+  -v "$PWD:/workspace" -v ./.cargo/registry:/usr/local/cargo/registry \
+  -v ./.cargo/git:/usr/local/cargo/git -w /workspace \
   -e CARGO_TARGET_DIR=/workspace/target rust:1.97.1-bookworm \
   cargo test -p newerdb-storage --lib --tests -- --nocapture
 docker run --rm --name newerdb-fault-clippy \
-  -v "$PWD:/workspace" -v /Users/livesite/.cargo/registry:/usr/local/cargo/registry \
-  -v /Users/livesite/.cargo/git:/usr/local/cargo/git -w /workspace \
+  -v "$PWD:/workspace" -v ./.cargo/registry:/usr/local/cargo/registry \
+  -v ./.cargo/git:/usr/local/cargo/git -w /workspace \
   -e CARGO_TARGET_DIR=/workspace/target rust:1.97.1-bookworm \
   cargo clippy -p newerdb-storage --all-targets --all-features -- -D warnings
 ```

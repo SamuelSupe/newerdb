@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: newerdb-server
+  namespace: newerdb
+data:
+  server.toml: |
+    [server]
+    listen = "0.0.0.0:7432"
+    metrics_listen = "0.0.0.0:7433"
+    max_connections = 256
+    client_read_timeout_seconds = 300
+    allow_insecure_remote = false
+
+    [storage]
+    backend = "s3"
+    bucket = "newerdb"
+    root = "newerdb/production"
+    region = "us-east-1"
+    endpoint = "https://s3.example.invalid"
+
+    [security]
+    tls_cert = "/etc/newerdb/tls/tls.crt"
+    tls_key = "/etc/newerdb/tls/tls.key"
+    tls_client_ca = "/etc/newerdb/tls/ca.crt"
+    tls_min_version = "1.3"

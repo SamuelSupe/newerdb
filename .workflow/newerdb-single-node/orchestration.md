@@ -21,8 +21,9 @@ for non-unique `SELECT`/`UPDATE`/`DELETE`; older manifests use summary fallback.
 Full scans feed 1,024-row batches; general materialization, `ORDER BY`,
 `DISTINCT`, and multiplicity-sensitive set operations spill at 64 MiB;
 `UNION ALL` streams left then right. Operators that still require random access
-fail closed at their state budget. The online index surface is a synchronous,
-durable, recoverable command phase rather than a background task.
+fail closed at their state budget. A regular `CREATE INDEX` is synchronous and
+durable; `CREATE INDEX CONCURRENTLY` and the configured six-hour compaction
+schedule use background maintenance with durable, recoverable phases.
 
 ## Dependency and ownership order
 
@@ -60,7 +61,7 @@ All candidates use the same bucket/prefix and externally injected credentials.
    head with `if-match`. A failed CAS leaves an orphan WAL; it is not applied.
 
 Current timing constants: TTL 30s, renewal 10s, safety 5s, clock skew 5s.
-Each database has an `mpsc` commit coordinator with a 250us coalescing window
+Each database has an `mpsc` commit coordinator with a 2ms coalescing window
 and a maximum of 64 write transactions per batch. It validates queued
 transactions in order, including Serializable read ranges and final
 `UNIQUE`/foreign-key checks, then writes one immutable WAL batch and performs
@@ -117,12 +118,14 @@ SSTs by primary key for physical `SELECT`/`UPDATE`/`DELETE`. Older manifests
 without `index_files` use the summary fallback; composite indexes require
 equality for every indexed column. Snapshot/restore, GC, and `admin check`
 include physical index SSTs. All L0 files are an overlay (newest key wins),
-and summary fallback can prune stable candidates. Eight L0 files trigger a full
-stable rewrite, and `admin compact` promotes L1/L2/L3/L4 (capped at L4) before
-GC. Full scans load additional blocks on demand into 1,024-row execution
-batches. Decoded row-SST blocks
-use a real 64 MiB LRU charged by decoded payload bytes, with hit/miss metrics
-for each row-SST file lookup; physical index SST lookups are not in this LRU.
+and summary fallback can prune stable candidates. Eight L0 files trigger
+incremental L0 compaction that retains stable L1+ baselines and rewrites only
+L0 row/index deltas, while `admin compact` promotes L1/L2/L3/L4 (capped at L4)
+before GC. Full scans load additional blocks on demand into 1,024-row execution
+batches. Decoded row-SST blocks use a real 512 MiB LRU charged by decoded
+payload bytes, with hit/miss metrics for each row-SST file lookup; physical
+index SST lookups are not in this LRU. Persisted exact table row counts let a
+stable `COUNT(*)` answer from metadata without loading 10M row SSTs.
 WAL updates/deletes after a checkpoint remain as
 runtime deltas and SST tombstones and override the checkpoint baseline. A
 per-database checkpoint-load pin covers complete lazy-table preload for
@@ -158,10 +161,12 @@ explicit count/age retention union; expired markers stop pinning their graph.
 
 The accepted source/test boundary includes custom SQL parsing, multi-database
 catalogs, tables/views/indexes/triggers/users/roles, CRUD/RETURNING,
-`INSERT ... SELECT`, ANSI-shaped `MERGE`, joins, non-correlated subqueries,
-sets, grouping/aggregates/HAVING, supported windows, JSON functions, bounded
-DECIMAL, PK/UNIQUE/NOT NULL/DEFAULT/CHECK/FK, Serializable/Read Committed OCC,
-savepoints, `ANALYZE`, `EXPLAIN`, and `EXPLAIN ANALYZE`. `USING`/`NATURAL`
+`INSERT ... SELECT`, ANSI-shaped `MERGE`, joins, bounded correlated
+`IN`/`EXISTS`/scalar subqueries, `CROSS`/`INNER`/`LEFT LATERAL`, sets,
+grouping/aggregates/HAVING, grouped+window evaluation, supported windows, JSON
+functions, bounded DECIMAL, PK/UNIQUE/NOT NULL/DEFAULT/CHECK/FK,
+Serializable/Read Committed OCC, savepoints, `ANALYZE`, `EXPLAIN`, and
+`EXPLAIN ANALYZE`. `RIGHT/FULL JOIN LATERAL` return `0A000`. `USING`/`NATURAL`
 joins hash-build the actual smaller side only for discrete-safe types and stream
 the probe RowStore; DECIMAL/float/JSON use nested loops. Full scans feed
 1,024-row batches; general
@@ -180,17 +185,22 @@ start-sequence visibility; Read Committed advances its read watermark per
 statement while OCC history remains pinned to transaction start, so a refreshed
 reader still rejects a lost update. Destructive DROP and table RENAME DDL use a
 writer-fair transaction gate and wait for active transactions; nullable ADD
-COLUMN remains online, and DROP clears local runtime/lazy state. A synchronous
-`CREATE INDEX` persists `Building` → `CatchingUp` → `Ready`; DML continues
-during preload, the final writer-fair barrier revalidates, recovery resumes, and
-duplicate-UNIQUE failure cleanup permits same-name retry. This is not an
-asynchronous background task. Transactional DDL remains unsupported.
+COLUMN remains online, and DROP clears local runtime/lazy state. Catalog-only
+transactional DDL covers `CREATE TABLE`, `ADD COLUMN`, `CREATE VIEW`, and
+`CREATE TRIGGER` with rollback/commit visibility, stale-catalog `40001`, and
+DDL/DML mixing `25001`. A regular `CREATE INDEX` persists `Building` →
+`CatchingUp` → `Ready` synchronously; `CREATE INDEX CONCURRENTLY` keeps DML
+writable during preload and uses background maintenance, with a final
+writer-fair barrier, recovery, and duplicate-UNIQUE failure cleanup. `DROP COLUMN`,
+physical-rewrite/mixed DDL-DML forms, and DDL savepoints remain unsupported.
 
-The handoff must preserve these other explicit boundaries: correlated/LATERAL
-subqueries, grouped+window combinations, broad cost-based planning, general
-spill beyond ORDER BY, true batch/vectorization, self-referential/cascading
-FKs, cross-database transactions, and full ANSI conformance are not implied by
-parser AST variants.
+The handoff must preserve these other explicit boundaries: broad cost-based
+planning, general spill beyond the bounded paths, true batch/vectorization,
+transition tables, cross-database transactions, and full ANSI conformance are
+not implied by parser AST variants. Bounded correlated subqueries,
+`CROSS`/`INNER`/`LEFT LATERAL`, grouped+window combinations, and
+self-referential/cascading FK actions are implemented within the documented
+boundary; `RIGHT/FULL JOIN LATERAL` remain unsupported.
 
 ## Protocol/daemon handoff
 
@@ -238,30 +248,52 @@ Current records:
 - [`results/minio-saturation-smoke.md`](results/minio-saturation-smoke.md):
   focused 100k/256-session/64-active/60s capacity, connection 257 rejection,
   zero unrecovered/protocol errors, gauge release, reconnect, and cleanup passed;
-  formal 10M x 3 x 600s performance remains open.
+  the formal 10M x 3 x 600s performance result is recorded below.
+- [`results/minio-oltp-formal-l0-compaction-r3.md`](results/minio-oltp-formal-l0-compaction-r3.md):
+  **PASS** for 10M rows, 256 authenticated connections, 64 active workers, and
+  three 600-second rounds. TPS/p95 were `394.971/277817us`,
+  `400.508/256800us`, and `400.808/245787us`; all rounds had zero unrecovered
+  and protocol errors and passed the three-round median 15% guard. Preload was
+  `881441ms`, peak RSS `8116436 KiB`, durable bytes `1252440087`, and the same
+  10M dataset recovered on node B in `38s` with point read/write and `admin`
+  checks. Connection 257 rejection, release/reconnect, and cleanup passed.
+  The implementation fix changed automatic full-table compaction to incremental
+  L0 compaction and persisted exact row counts for the `COUNT(*)` fast path.
+  Aggregate p95 remains about `246–278ms` and round-1 p99 about `980ms`, so
+  customer SLO/tail-latency optimization remains open; this result does not
+  close the 1 TiB gate.
 - [`results/oltp-smoke.md`](results/oltp-smoke.md): real 2k/4/2/5s OLTP smoke
   passed with object operation/byte metric deltas; cache counters were zero
-  because no checkpoint ran; formal 10M/256/64/three-round scale and 1 TiB/60s
-  gates remain open.
+  because no checkpoint ran; the formal 10M/256/64/three-round result is
+  recorded above, while the 1 TiB/60s gate remains open.
 - [`results/group-commit-minio.md`](results/group-commit-minio.md): focused
   OrbStack MinIO group-commit/takeover run passed with 64 write transactions,
   6 WAL batches, maximum batch size 25, 4 object operations per batch, and a
   fresh node B recovering all 64 transactions before continuing to write. A
   first transient network failure led the acceptance script to add fast
-  container-exit diagnostics; the independent final rerun passed. This does
-  not close the formal 10M-row baseline.
-- The full isolated OrbStack workspace gate passes 188 tests with 0 failures
-  and 1 ignored test; strict all-target Clippy and rustfmt pass. Focused
-  breakdown: `durable_recovery` 29, `storage` 15, `engine_behavior` 73, and
-  five ORDER BY, two DISTINCT, three set-operation spill/streaming tests, and
-  three streaming hash-probe tests.
+  container-exit diagnostics; the independent final rerun passed. This focused
+  result does not itself establish the formal capacity gate.
+- [`results/p1-p2-functional-completeness.md`](results/p1-p2-functional-completeness.md):
+  records the bounded H-013 surface: correlated `IN`/`EXISTS`/scalar
+  subqueries, `CROSS`/`INNER`/`LEFT LATERAL`, grouped+window evaluation, FK
+  `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL` including self-reference,
+  row/statement triggers without transition tables, catalog-only transactional
+  DDL, synchronous regular indexes, and background `CREATE INDEX CONCURRENTLY`
+  completion. Unsupported boundaries remain explicit in the companion result.
+- The current isolated OrbStack `rust:1.97.1-bookworm` workspace gate passes
+  215 tests with 0 failures and 1 ignored test; strict all-target Clippy and
+  rustfmt pass. Focused breakdown includes `durable_recovery` 34, `storage`
+  17, `engine_behavior` 87, and the H-012/H-013 partitioned JOIN/window,
+  RowStore replay, functional-completeness, and independent-memory-backend
+  regressions.
   These focused counts do not close the
   formal scale, broader WAN/provider partition, fuzz, or soak gates; the
   expanded physical-index MinIO handoff and one real MinIO partition are
   recorded in the acceptance results.
 - Focused deterministic fuzz-like tests pass for 128 protocol frames and 256
-  generated SQL inputs without panics. They are not `cargo-fuzz`; full fuzz,
-  formal performance, broader protocol/security fuzz, and soak evidence remains open.
+  generated SQL inputs without panics. The selected SQL and `protocol_frame`
+  60-second cargo-fuzz gates also pass; the 1 TiB gate, broader
+  protocol/security fuzz, and soak evidence remain open.
 
 The workflow stays `in_progress` until the remaining implementation and
 evidence gates in [`plan.md`](plan.md) and [`final-report.md`](final-report.md)
@@ -327,3 +359,123 @@ selected build-side ordering, cancellation, and spill-backed output remain
 unchanged. This packet does not add hash support for DECIMAL, floating point,
 JSON, arbitrary `ON` predicates, or an unbounded/skew-proof disk-partitioned
 build side.
+
+## H-011 formal capacity, latency, and takeover gate
+
+Goal: close the production-release scale evidence gap without treating the
+100k saturation smoke or synthetic filesystem metadata as production proof.
+
+The 10M capacity/stability and same-dataset takeover subgate is now **PASS** in
+[`results/minio-oltp-formal-l0-compaction-r3.md`](results/minio-oltp-formal-l0-compaction-r3.md).
+The external 1 TiB/60s gate remains P0 pending: this host has only about 329 GiB
+free while the standard requires at least 1.2 TiB of real object capacity.
+Sparse files, metadata-only counters, and compression are not substitutes for
+referenced durable bytes.
+
+Success criteria:
+
+1. Run a release-profile MinIO workload with 10,000,000 verified rows, 256
+   authenticated connections, 64 active workers, and three consecutive
+   600-second rounds. Every round must have zero unrecovered and protocol
+   errors; report TPS and p50/p95/p99 separately for reads and writes, object
+   operations, WAL grouping, CPU, RSS, and durable bytes.
+2. Use the median of the three completed rounds as the within-run reference.
+   Every round must remain within the directional 15% guard: TPS must be at
+   least median TPS × 0.85 and p95 latency must be at most median p95 × 1.15.
+   This stability guard is not a customer SLO; an explicit production
+   latency/capacity promise still requires an approved SLO.
+3. Demonstrate a verifiable 1 TiB logical durable dataset whose manifests and
+   referenced objects are checked from a fresh process. Stop the active node,
+   remove its disposable local state, acquire a newer fencing epoch, recover,
+   pass readiness and a representative point read/write, and measure no more
+   than 60 seconds from replacement-node start to readiness.
+4. Preserve raw JSON/TSV/Prometheus/resource samples and a human-readable
+   result. A resource-limited or failed run remains a failure/blocker with the
+   exact limiting phase; it must not be rewritten as PASS.
+
+Execution order: profile and remove confirmed serialization bottlenecks on the
+existing 100k/256/64 case, add a single reproducible formal-scale driver, run a
+bounded qualification step, then run the full 10M/3x600 gate. The 1 TiB gate
+runs only where object-store capacity is at least the intended durable size
+plus safety headroom; sparse files, metadata-only counters, and compression
+claims are not substitutes for referenced durable bytes.
+
+Risk controls: all runtime resources use unique disposable MinIO roots,
+networks, containers, and volumes. Credentials remain ephemeral. The driver
+must preflight CPU, memory, and free capacity and fail before allocation when
+the configured safety margin is unavailable. No external deployment, remote
+publication, or deletion outside the owned run resources is authorized.
+
+## H-012 P1 production-hardening batch
+
+Goal: close the actionable P1 gaps without changing the approved single-active,
+custom-protocol, object-store-authority product boundary.
+
+Success criteria:
+
+1. A non-loopback TLS listener can require a client certificate from a
+   configured CA, can enforce TLS 1.3 only, and bounds incomplete or idle
+   protocol reads so slow clients cannot hold a connection slot forever.
+2. Query operators that currently fail solely because a hash-build or window
+   state crosses the private-memory budget gain a bounded spill/partition path,
+   while cancellation, NULL/duplicate semantics, and private-file cleanup stay
+   intact. If a boundary remains, the error and plan must identify it exactly.
+3. The repository contains reproducible release-image, CI, deployment,
+   configuration, upgrade/rollback, health, and operational-check artifacts.
+   No credential or environment-specific endpoint is embedded.
+4. README, architecture, workflow state, and packet records describe the same
+   current settings and evidence. Focused gates, the full workspace gate,
+   Clippy, rustfmt, and applicable runtime acceptance run in OrbStack.
+
+Work packets:
+
+- H-012A owns `newerdbd` listener security and protocol resource limits.
+- H-012B owns query-state spill/partition execution and its physical-plan
+  boundary.
+- H-012C owns release/deployment/upgrade artifacts and documentation sync.
+- H-012V owns independent OrbStack verification and evidence review.
+
+Integration policy: preserve durable formats, SQL/MVCC semantics, the custom
+wire protocol, and single-active fencing. Do not claim replication, hot standby,
+cross-database transactions, PostgreSQL/MySQL compatibility, or the external
+1 TiB gate. Runtime and documentation evidence must distinguish implemented,
+focused-tested, and production-verified states.
+
+## H-013 P1/P2 functional-completeness batch
+
+Goal: close the actionable P1/P2 feature gaps identified after H-012 while
+preserving the approved single-active, object-store-authority product boundary.
+
+Success criteria:
+
+1. SQL and DDL forms already represented by the parser do not stop at an
+   engine-level placeholder: transactional catalog changes, supported ALTER
+   TABLE actions, UPDATE FROM, DELETE USING, and bounded correlated/LATERAL
+   evaluation have explicit atomicity and ambiguity semantics.
+2. Secondary indexes accept bounded partial and expression definitions with
+   durable recovery and DML maintenance; foreign-key actions and self-reference
+   preserve statement atomicity; trigger and grant surfaces either execute or
+   expose a narrower documented product boundary.
+3. Online index and compaction work can be scheduled outside the requesting
+   session without weakening lease fencing, crash recovery, or single-active
+   ownership. Maintenance remains observable and bounded.
+4. Focused behavior tests, the full workspace gate, strict Clippy, rustfmt, and
+   applicable runtime acceptance pass in OrbStack. Product documents and this
+   workflow report only evidence produced by those gates.
+
+Work packets:
+
+- H-013A owns SQL/DDL execution semantics in `newerdb-engine` and only the AST
+  changes required to expose those semantics.
+- H-013B owns index, foreign-key, trigger, and authorization completion without
+  changing durable authority or cross-database boundaries.
+- H-013C owns asynchronous maintenance scheduling and daemon lifecycle wiring.
+- H-013V owns Luna MAX OrbStack verification, regression triage, and evidence.
+- H-013D owns Luna MAX documentation and workflow-state synchronization after
+  verification is final.
+
+Integration policy: prefer explicit bounded semantics over compatibility
+claims. No packet may introduce cross-database transactions, replication,
+PostgreSQL/MySQL wire compatibility, unbounded in-memory state, or a local
+durable fallback. Existing dirty-worktree changes belong to the active product
+work and must not be reverted.

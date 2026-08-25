@@ -112,6 +112,14 @@ impl RowStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn owned_spill_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Memory(_) => Vec::new(),
+            Self::Spilled(rows) => rows.paths.clone(),
+        }
+    }
+
     pub(crate) fn for_each_batch(
         &self,
         batch_rows: usize,
@@ -160,6 +168,32 @@ impl RowStore {
                 ),
             )),
         }
+    }
+
+    pub(crate) fn read_all_with_memory_limit(
+        &self,
+        operator: &str,
+        memory_limit: usize,
+    ) -> EngineResult<Vec<Row>> {
+        let memory_limit = memory_limit.max(1);
+        let mut memory_bytes = 0_usize;
+        let mut output = Vec::new();
+        self.for_each_batch(DEFAULT_QUERY_BATCH_ROWS, |batch| {
+            for row in batch {
+                memory_bytes = memory_bytes.saturating_add(row_storage_bytes(&row)?);
+                if memory_bytes > memory_limit {
+                    return Err(EngineError::new(
+                        "54000",
+                        format!(
+                            "{operator} requires more than the {memory_limit} byte query memory budget"
+                        ),
+                    ));
+                }
+                output.push(row);
+            }
+            Ok(())
+        })?;
+        Ok(output)
     }
 
     pub(crate) fn slice(self, offset: usize, limit: usize) -> EngineResult<Self> {
@@ -211,10 +245,7 @@ impl RowStoreBuilder {
     }
 
     pub(crate) fn push(&mut self, row: Row) -> EngineResult<()> {
-        let row_bytes = serde_json::to_vec(&row)
-            .map_err(|error| EngineError::new("XX001", format!("size query row: {error}")))?
-            .len()
-            .saturating_add(1);
+        let row_bytes = row_storage_bytes(&row)?;
         self.memory_bytes = self.memory_bytes.saturating_add(row_bytes);
         self.memory.push(row);
         self.row_count = self.row_count.saturating_add(1);
@@ -249,6 +280,12 @@ impl RowStoreBuilder {
         self.memory_bytes = 0;
         Ok(())
     }
+}
+
+fn row_storage_bytes(row: &Row) -> EngineResult<usize> {
+    serde_json::to_vec(row)
+        .map_err(|error| EngineError::new("XX001", format!("size query row: {error}")))
+        .map(|encoded| encoded.len().saturating_add(1))
 }
 
 impl Drop for RowStoreBuilder {
@@ -369,5 +406,44 @@ mod tests {
 
         drop(spilled);
         assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn read_all_with_memory_limit_replays_spill_and_cleans_up_on_drop() -> EngineResult<()> {
+        let expected = (0..4).map(test_row).collect::<Vec<_>>();
+        let mut builder = RowStoreBuilder::with_memory_limit(1);
+        for row in expected.iter().cloned() {
+            builder.push(row)?;
+        }
+        let store = builder.finish()?;
+        let RowStore::Spilled(spilled) = &store else {
+            panic!("small memory limit should create a spilled row store");
+        };
+        let paths = spilled.paths.clone();
+        let memory_limit = expected
+            .iter()
+            .map(row_storage_bytes)
+            .try_fold(0_usize, |total, bytes| {
+                bytes.map(|bytes| total.saturating_add(bytes))
+            })?;
+
+        assert_eq!(
+            store.read_all_with_memory_limit("row-store test", memory_limit)?,
+            expected
+        );
+        assert_eq!(
+            store.read_all_with_memory_limit("row-store test", memory_limit)?,
+            expected
+        );
+        let error = store
+            .read_all_with_memory_limit("row-store test", memory_limit - 1)
+            .expect_err("one byte below the row budget should fail");
+        assert_eq!(error.sqlstate, "54000");
+        assert!(error.message.contains("row-store test"));
+        assert!(paths.iter().all(|path| path.is_file()));
+
+        drop(store);
+        assert!(paths.iter().all(|path| !path.exists()));
+        Ok(())
     }
 }

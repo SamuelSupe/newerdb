@@ -1,7 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -10,7 +10,8 @@ use chrono::Utc;
 use newerdb_storage::{
     CLOCK_SKEW_MS, DatabaseStore, IndexMutation, InstanceStore, LEASE_SAFETY_MS, LeaseStore,
     LeaseToken, Manifest, ManifestFile, ManifestIndexFile, ManifestIndexSummary, ObjectKind,
-    RowMutation, Storage, SystemStore, WalBatch, WalTransaction, sst_key, system_sst_key,
+    RowMutation, Storage, SystemStore, WalBatch, WalPointer, WalTransaction, sst_key,
+    system_sst_key,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,12 +21,16 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{Catalog, DatabaseRuntime, EngineError, EngineResult, Key, Mutation, Row};
+use crate::{
+    Catalog, ColumnDefinition, DatabaseRuntime, EngineError, EngineResult, EvalContext, Key,
+    Mutation, Row,
+};
+use newerdb_sql::Expr;
 
 const CATALOG_TABLE: &str = "__NEWERDB_CATALOG";
 const CATALOG_KEY: &[u8] = b"catalog-v1";
 const TARGET_SST_BLOCK_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const L0_COMPACTION_TRIGGER_FILES: usize = 8;
 const MAX_SST_LEVEL: u32 = 4;
 const RECOVERY_STAT_CONCURRENCY: usize = 64;
@@ -64,7 +69,10 @@ pub struct BootstrapIdentity {
 
 pub(crate) struct CheckpointTable {
     pub table_id: Uuid,
+    pub row_count: Option<u64>,
     pub full_rows: Option<Vec<(Key, Row)>>,
+    pub compact: bool,
+    pub compact_l0: bool,
     pub changes: Vec<CheckpointEntry>,
     pub indexes: Vec<CheckpointIndex>,
 }
@@ -72,6 +80,18 @@ pub(crate) struct CheckpointTable {
 pub(crate) struct CheckpointIndex {
     pub index_id: Uuid,
     pub column_positions: Vec<usize>,
+    pub table_name: String,
+    pub columns: Vec<ColumnDefinition>,
+    pub key_expressions: Vec<Expr>,
+    pub predicate: Option<Expr>,
+}
+
+pub(crate) struct PreparedCheckpoint {
+    database_id: Uuid,
+    store: DatabaseStore,
+    manifest: Manifest,
+    table_ids: Vec<Uuid>,
+    loaded_files: HashMap<Uuid, HashSet<String>>,
 }
 
 #[derive(Debug)]
@@ -85,6 +105,7 @@ pub(crate) struct DurableState {
     lazy_tables: RwLock<HashMap<(Uuid, Uuid), LazyTable>>,
     checkpoint_loads: StdMutex<HashMap<Uuid, Arc<AtomicUsize>>>,
     block_cache: Mutex<SstBlockCache>,
+    block_loads: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
     wal_tail_bytes: AtomicU64,
 }
 
@@ -119,6 +140,28 @@ fn next_compaction_level(table: &LazyTable) -> u32 {
         .map_or(1, |level| level.saturating_add(1).min(MAX_SST_LEVEL))
 }
 
+fn merge_latest_index_entry(
+    entries: &mut std::collections::BTreeMap<(Vec<u8>, Vec<u8>), SstIndexEntry>,
+    entry: SstIndexEntry,
+) -> EngineResult<()> {
+    let key = (entry.key.clone(), entry.row_key.clone());
+    match entries.get(&key) {
+        Some(existing) if existing.sequence > entry.sequence => Ok(()),
+        Some(existing)
+            if existing.sequence == entry.sequence && existing.present != entry.present =>
+        {
+            Err(EngineError::new(
+                "XX001",
+                "conflicting index SST entries share a key and sequence",
+            ))
+        }
+        _ => {
+            entries.insert(key, entry);
+            Ok(())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SstTableBlock {
     database_id: Uuid,
@@ -148,6 +191,7 @@ pub(crate) struct LoadedCheckpointBlock {
 #[derive(Debug)]
 struct CachedSstBlock {
     block: Arc<SstTableBlock>,
+    checksum: String,
     bytes: usize,
     last_access: u64,
 }
@@ -170,14 +214,17 @@ impl SstBlockCache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Arc<SstTableBlock>> {
+    fn get(&mut self, key: &str, checksum: &str) -> Option<Arc<SstTableBlock>> {
         let entry = self.entries.get_mut(key)?;
+        if entry.checksum != checksum {
+            return None;
+        }
         self.access_clock = self.access_clock.saturating_add(1);
         entry.last_access = self.access_clock;
         Some(entry.block.clone())
     }
 
-    fn insert(&mut self, key: String, block: Arc<SstTableBlock>, bytes: usize) {
+    fn insert(&mut self, key: String, checksum: String, block: Arc<SstTableBlock>, bytes: usize) {
         if bytes > self.max_bytes {
             return;
         }
@@ -203,6 +250,7 @@ impl SstBlockCache {
             key,
             CachedSstBlock {
                 block,
+                checksum,
                 bytes,
                 last_access: self.access_clock,
             },
@@ -289,6 +337,7 @@ impl DurableState {
             lazy_tables: RwLock::new(HashMap::new()),
             checkpoint_loads: StdMutex::new(HashMap::new()),
             block_cache: Mutex::new(SstBlockCache::new(DEFAULT_SST_BLOCK_CACHE_BYTES)),
+            block_loads: StdMutex::new(HashMap::new()),
             wal_tail_bytes: AtomicU64::new(0),
         });
 
@@ -307,6 +356,13 @@ impl DurableState {
             for batch in recovered.batches {
                 state.add_wal_tail_bytes(estimated_wal_bytes(&batch));
                 let mutations = decode_batch_mutations(&batch)?;
+                if recovered.manifest.is_some() {
+                    let table_ids = mutations
+                        .iter()
+                        .map(Mutation::table_id)
+                        .collect::<HashSet<_>>();
+                    runtime.invalidate_row_counts(&table_ids);
+                }
                 runtime.apply(batch.sequence, &mutations)?;
             }
             runtimes.insert(database.id, runtime);
@@ -441,6 +497,8 @@ impl DurableState {
             level: 1,
             min_key: None,
             max_key: None,
+            bloom_filter: Vec::new(),
+            bloom_hashes: 0,
             row_count: 1,
             size_bytes: u64::try_from(object.data.len())
                 .map_err(|_| EngineError::new("XX001", "catalog SST size overflow"))?,
@@ -534,15 +592,47 @@ impl DurableState {
                 {
                     return Some(*table_id);
                 }
-                (table.files.is_empty()
-                    || table.files.iter().all(|file| file.level == 0)
-                    || table.files.iter().filter(|file| file.level == 0).count()
+                (table.files.is_empty() || table.files.iter().all(|file| file.level == 0))
+                    .then_some(*table_id)
+            })
+            .collect()
+    }
+
+    pub async fn checkpoint_l0_compaction_table_ids(
+        &self,
+        database_id: Uuid,
+        tables: &[(Uuid, Vec<Uuid>)],
+    ) -> HashSet<Uuid> {
+        let lazy_tables = self.lazy_tables.read().await;
+        tables
+            .iter()
+            .filter_map(|(table_id, indexes)| {
+                let table = lazy_tables.get(&(database_id, *table_id))?;
+                (indexes
+                    .iter()
+                    .all(|index_id| table.index_files.contains_key(index_id))
+                    && table.files.iter().any(|file| file.level > 0)
+                    && table.files.iter().filter(|file| file.level == 0).count()
                         >= L0_COMPACTION_TRIGGER_FILES)
                     .then_some(*table_id)
             })
             .collect()
     }
 
+    pub async fn checkpoint_runtime_full_table_ids(
+        &self,
+        database_id: Uuid,
+        full_table_ids: &HashSet<Uuid>,
+    ) -> HashSet<Uuid> {
+        let lazy_tables = self.lazy_tables.read().await;
+        full_table_ids
+            .iter()
+            .filter(|table_id| !lazy_tables.contains_key(&(database_id, **table_id)))
+            .copied()
+            .collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn write_checkpoint_ssts(
         &self,
         database_id: Uuid,
@@ -565,7 +655,10 @@ impl DurableState {
         let mut loaded_files = HashMap::new();
         for CheckpointTable {
             table_id,
+            row_count: _,
             full_rows,
+            compact,
+            compact_l0,
             changes,
             indexes,
         } in tables
@@ -596,6 +689,121 @@ impl DurableState {
                     )
                     .await?;
                 let loaded = files.iter().map(|file| file.key.clone()).collect();
+                (files, summaries, loaded)
+            } else if compact {
+                let previous = previous.remove(&table_id).ok_or_else(|| {
+                    EngineError::new("XX001", "compaction is missing its previous table manifest")
+                })?;
+                let rows = self
+                    .merge_checkpoint_rows(
+                        database_id,
+                        table_id,
+                        sequence,
+                        previous.sequence,
+                        previous.files.clone(),
+                        changes,
+                    )
+                    .await?
+                    .into_iter()
+                    .filter_map(|(key, row)| row.map(|row| (key, row)))
+                    .collect::<Vec<_>>();
+                index_files.extend(
+                    self.write_full_index_ssts(
+                        database_id,
+                        table_id,
+                        sequence,
+                        compacted_level,
+                        &rows,
+                        &indexes,
+                    )
+                    .await?,
+                );
+                let (files, summaries) = self
+                    .write_sst_entries(
+                        database_id,
+                        table_id,
+                        sequence,
+                        compacted_level,
+                        rows.into_iter()
+                            .map(|(key, row)| (key, Some(row)))
+                            .collect(),
+                        &indexes,
+                    )
+                    .await?;
+                (files, summaries, HashSet::new())
+            } else if compact_l0 {
+                let previous = previous.remove(&table_id).ok_or_else(|| {
+                    EngineError::new(
+                        "XX001",
+                        "L0 compaction is missing its previous table manifest",
+                    )
+                })?;
+                let compacted_changes = self
+                    .merge_checkpoint_rows(
+                        database_id,
+                        table_id,
+                        sequence,
+                        previous.sequence,
+                        previous
+                            .files
+                            .iter()
+                            .filter(|file| file.level == 0)
+                            .cloned()
+                            .collect(),
+                        changes,
+                    )
+                    .await?;
+                let active_indexes = indexes
+                    .iter()
+                    .map(|index| index.index_id)
+                    .collect::<HashSet<_>>();
+                let retained_row_keys = previous
+                    .files
+                    .iter()
+                    .filter(|file| file.level > 0)
+                    .map(|file| file.key.clone())
+                    .collect::<HashSet<_>>();
+                let compacted_index_files = self
+                    .write_compacted_l0_index_ssts(
+                        database_id,
+                        table_id,
+                        sequence,
+                        &previous,
+                        index_changes,
+                        &indexes,
+                    )
+                    .await?;
+                files.extend(previous.files.iter().filter(|file| file.level > 0).cloned());
+                index_summaries.extend(
+                    previous
+                        .index_summaries
+                        .into_values()
+                        .flat_map(HashMap::into_values)
+                        .filter(|summary| retained_row_keys.contains(&summary.file_key)),
+                );
+                index_files.extend(
+                    previous
+                        .index_files
+                        .iter()
+                        .filter(|(index_id, _)| active_indexes.contains(index_id))
+                        .flat_map(|(_, files)| files.iter())
+                        .filter(|file| file.level > 0)
+                        .cloned(),
+                );
+                index_files.extend(compacted_index_files);
+                let (files, summaries) = self
+                    .write_sst_entries(
+                        database_id,
+                        table_id,
+                        sequence,
+                        0,
+                        compacted_changes,
+                        &indexes,
+                    )
+                    .await?;
+                let mut loaded = previous.loaded_files;
+                loaded.retain(|key| retained_row_keys.contains(key));
+                loaded.extend(files.iter().map(|file| file.key.clone()));
                 (files, summaries, loaded)
             } else {
                 let previous = previous.remove(&table_id).ok_or_else(|| {
@@ -649,6 +857,39 @@ impl DurableState {
         Ok((files, index_summaries, index_files, loaded_files))
     }
 
+    async fn merge_checkpoint_rows(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        sequence: u64,
+        previous_sequence: u64,
+        files: Vec<ManifestFile>,
+        changes: Vec<CheckpointEntry>,
+    ) -> EngineResult<Vec<CheckpointEntry>> {
+        let mut rows = std::collections::BTreeMap::<Key, (u64, Option<Row>)>::new();
+        for file in &files {
+            let block = self
+                .read_sst_file_uncached(database_id, table_id, previous_sequence, file)
+                .await?;
+            for (key, row) in &block.rows {
+                let current = rows.entry(key.clone()).or_insert((0, None));
+                if block.sequence >= current.0 {
+                    *current = (block.sequence, Some(row.clone()));
+                }
+            }
+            for key in &block.tombstones {
+                let current = rows.entry(key.clone()).or_insert((0, None));
+                if block.sequence >= current.0 {
+                    *current = (block.sequence, None);
+                }
+            }
+        }
+        for (key, row) in changes {
+            rows.insert(key, (sequence, row));
+        }
+        Ok(rows.into_iter().map(|(key, (_, row))| (key, row)).collect())
+    }
+
     async fn write_full_index_ssts(
         &self,
         database_id: Uuid,
@@ -663,14 +904,19 @@ impl DurableState {
             let entries = rows
                 .iter()
                 .map(|(row_key, row)| {
-                    Ok(SstIndexEntry {
-                        sequence,
-                        key: encode_checkpoint_index_key(row, &index.column_positions)?,
-                        row_key: row_key.0.clone(),
-                        present: true,
-                    })
+                    Ok(
+                        encode_checkpoint_index_key(row, index)?.map(|key| SstIndexEntry {
+                            sequence,
+                            key,
+                            row_key: row_key.0.clone(),
+                            present: true,
+                        }),
+                    )
                 })
-                .collect::<EngineResult<Vec<_>>>()?;
+                .collect::<EngineResult<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             files.extend(
                 self.write_index_sst_entries(
                     database_id,
@@ -740,17 +986,89 @@ impl DurableState {
         Ok(files)
     }
 
+    async fn write_compacted_l0_index_ssts(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        sequence: u64,
+        previous: &LazyTable,
+        changes: &[(u64, IndexMutation)],
+        indexes: &[CheckpointIndex],
+    ) -> EngineResult<Vec<ManifestIndexFile>> {
+        let mut files = Vec::new();
+        for index in indexes {
+            let mut latest = std::collections::BTreeMap::new();
+            if let Some(previous_files) = previous.index_files.get(&index.index_id) {
+                for file in previous_files.iter().filter(|file| file.level == 0) {
+                    let block = self
+                        .read_index_sst_file(
+                            database_id,
+                            table_id,
+                            index.index_id,
+                            previous.sequence,
+                            file,
+                        )
+                        .await?;
+                    for entry in block.entries {
+                        merge_latest_index_entry(&mut latest, entry)?;
+                    }
+                }
+            }
+            let index_id = index.index_id.to_string();
+            for (mutation_sequence, mutation) in changes {
+                let (candidate, key, row_key, present) = match mutation {
+                    IndexMutation::Put {
+                        index,
+                        key,
+                        row_key,
+                    } => (index, key, row_key, true),
+                    IndexMutation::Delete {
+                        index,
+                        key,
+                        row_key,
+                    } => (index, key, row_key, false),
+                };
+                if candidate == &index_id {
+                    merge_latest_index_entry(
+                        &mut latest,
+                        SstIndexEntry {
+                            sequence: *mutation_sequence,
+                            key: key.clone(),
+                            row_key: row_key.clone(),
+                            present,
+                        },
+                    )?;
+                }
+            }
+            if !latest.is_empty() {
+                files.extend(
+                    self.write_index_sst_entries(
+                        database_id,
+                        table_id,
+                        index.index_id,
+                        sequence,
+                        0,
+                        latest.into_values().collect(),
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(files)
+    }
+
     async fn write_sst_entries(
         &self,
         database_id: Uuid,
         table_id: Uuid,
         sequence: u64,
         level: u32,
-        entries: Vec<CheckpointEntry>,
+        mut entries: Vec<CheckpointEntry>,
         indexes: &[CheckpointIndex],
     ) -> EngineResult<(Vec<ManifestFile>, Vec<ManifestIndexSummary>)> {
         let mut files = Vec::new();
         let mut index_summaries = Vec::new();
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let mut blocks = split_sst_entries(entries)?;
         if level > 0 && blocks.is_empty() {
             blocks.push(Vec::new());
@@ -784,7 +1102,7 @@ impl DurableState {
                 database_id,
                 table_id,
                 sequence,
-                bloom_filter,
+                bloom_filter: bloom_filter.clone(),
                 bloom_hashes,
                 rows,
                 tombstones,
@@ -802,6 +1120,8 @@ impl DurableState {
                 level,
                 min_key,
                 max_key,
+                bloom_filter: if level == 0 { bloom_filter } else { Vec::new() },
+                bloom_hashes: if level == 0 { bloom_hashes } else { 0 },
                 row_count,
                 size_bytes: u64::try_from(object.data.len())
                     .map_err(|_| EngineError::new("XX001", "SST size overflow"))?,
@@ -869,12 +1189,12 @@ impl DurableState {
         Ok(files)
     }
 
-    pub async fn checkpoint_database(
+    pub async fn prepare_checkpoint_database(
         &self,
         database_id: Uuid,
         sequence: u64,
         tables: Vec<CheckpointTable>,
-    ) -> EngineResult<()> {
+    ) -> EngineResult<PreparedCheckpoint> {
         let lease = self.write_lease().await?;
         let store = self
             .databases
@@ -885,9 +1205,10 @@ impl DurableState {
             .ok_or_else(|| EngineError::new("3D000", "database store is not available"))?;
         let recovered = store.recover().await.map_err(storage_error)?;
         let head = recovered.head;
-        if head.sequence != sequence {
-            return Err(EngineError::serialization_failure(
-                "database advanced while checkpoint metadata was captured",
+        if head.sequence < sequence {
+            return Err(EngineError::new(
+                "XX001",
+                "database storage is behind the checkpoint runtime sequence",
             ));
         }
         let generation = head.manifest.as_ref().map_or(Ok(1), |pointer| {
@@ -899,6 +1220,7 @@ impl DurableState {
         let index_changes = recovered
             .batches
             .iter()
+            .filter(|batch| batch.sequence <= sequence)
             .flat_map(|batch| {
                 batch.transactions.iter().flat_map(move |transaction| {
                     transaction
@@ -910,6 +1232,14 @@ impl DurableState {
             })
             .collect::<Vec<_>>();
         let checkpoint_table_ids: Vec<_> = tables.iter().map(|table| table.table_id).collect();
+        let table_row_counts = tables
+            .iter()
+            .filter_map(|table| {
+                table
+                    .row_count
+                    .map(|count| (table.table_id.to_string(), count))
+            })
+            .collect();
         let (files, index_summaries, index_files, loaded_files) = self
             .write_checkpoint_ssts(database_id, sequence, tables, &index_changes)
             .await?;
@@ -920,31 +1250,53 @@ impl DurableState {
             sequence,
             lease.fencing_epoch(),
         );
-        manifest.base_wal = head.wal;
+        manifest.base_wal = checkpoint_wal_pointer(
+            sequence,
+            head.sequence,
+            head.wal.as_ref(),
+            recovered.manifest.as_ref(),
+            &recovered.batches,
+        )?;
         manifest.files = files;
         manifest.index_summaries = index_summaries;
         manifest.index_files = index_files;
+        manifest.table_row_counts = table_row_counts;
         store
             .put_manifest(manifest.clone())
             .await
             .map_err(storage_error)?;
+        Ok(PreparedCheckpoint {
+            database_id,
+            store,
+            manifest,
+            table_ids: checkpoint_table_ids,
+            loaded_files,
+        })
+    }
+
+    pub async fn activate_checkpoint_database(
+        &self,
+        prepared: PreparedCheckpoint,
+    ) -> EngineResult<()> {
+        let PreparedCheckpoint {
+            database_id,
+            store,
+            manifest,
+            table_ids,
+            loaded_files,
+        } = prepared;
         let _lease_operation = self.lease_operation.read().await;
         let current_lease = self.write_lease().await?;
-        if current_lease.fencing_epoch() != lease.fencing_epoch() {
+        if current_lease.fencing_epoch() != manifest.fencing_epoch {
             return Err(fenced_error());
         }
         match store
-            .activate_manifest(&current_lease, &manifest, now_ms())
+            .activate_persisted_manifest(&current_lease, &manifest, now_ms())
             .await
         {
             Ok(_) => {
-                self.install_checkpoint_manifest(
-                    database_id,
-                    &manifest,
-                    &checkpoint_table_ids,
-                    &loaded_files,
-                )
-                .await?;
+                self.install_checkpoint_manifest(database_id, &manifest, &table_ids, &loaded_files)
+                    .await?;
                 Ok(())
             }
             Err(error) => {
@@ -982,12 +1334,12 @@ impl DurableState {
         Ok(Some(blocks))
     }
 
-    pub async fn load_checkpoint_key(
+    pub async fn load_checkpoint_keys(
         &self,
         database_id: Uuid,
         table_id: Uuid,
-        key: &Key,
-    ) -> EngineResult<Option<(Vec<LoadedCheckpointBlock>, Vec<String>)>> {
+        keys: &[Key],
+    ) -> EngineResult<Option<Vec<LoadedCheckpointBlock>>> {
         let Some(lazy) = self
             .lazy_tables
             .read()
@@ -998,17 +1350,16 @@ impl DurableState {
             return Ok(None);
         };
         let mut blocks = Vec::new();
-        let mut loaded = Vec::new();
         for file in lazy.files.iter().filter(|file| {
-            !lazy.loaded_files.contains(&file.key) && manifest_file_contains(file, &key.0)
+            !lazy.loaded_files.contains(&file.key)
+                && keys.iter().any(|key| manifest_file_contains(file, &key.0))
         }) {
             let block = self
                 .read_sst_file(database_id, table_id, lazy.sequence, file)
                 .await?;
-            blocks.push(loaded_checkpoint_block(&block));
-            loaded.push(file.key.clone());
+            blocks.push(loaded_checkpoint_keys(&block, keys));
         }
-        Ok(Some((blocks, loaded)))
+        Ok(Some(blocks))
     }
 
     pub async fn lookup_checkpoint_index(
@@ -1113,7 +1464,7 @@ impl DurableState {
     ) -> EngineResult<SstIndexBlock> {
         let encoded = self
             .storage
-            .read_object(&file.key)
+            .read_immutable_object(&file.key)
             .await
             .map_err(storage_error)?
             .data;
@@ -1145,15 +1496,69 @@ impl DurableState {
         sequence: u64,
         file: &ManifestFile,
     ) -> EngineResult<Arc<SstTableBlock>> {
-        if let Some(block) = self.block_cache.lock().await.get(&file.key) {
+        if let Some(block) = self.block_cache.lock().await.get(&file.key, &file.checksum) {
             self.storage.metrics().record_block_cache_access(true);
-            validate_sst_block(&block, database_id, table_id, sequence, file)?;
+            validate_cached_sst_block(&block, database_id, table_id, sequence, file)?;
+            return Ok(block);
+        }
+        let load_lock = self.block_load_lock(&file.key);
+        let _load_guard = load_lock.lock().await;
+        if let Some(block) = self.block_cache.lock().await.get(&file.key, &file.checksum) {
+            self.storage.metrics().record_block_cache_access(true);
+            validate_cached_sst_block(&block, database_id, table_id, sequence, file)?;
             return Ok(block);
         }
         self.storage.metrics().record_block_cache_access(false);
+        let (block, payload_bytes) = self
+            .read_sst_file_from_storage(database_id, table_id, sequence, file)
+            .await?;
+        self.block_cache.lock().await.insert(
+            file.key.clone(),
+            file.checksum.clone(),
+            block.clone(),
+            payload_bytes,
+        );
+        Ok(block)
+    }
+
+    fn block_load_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut loads = self
+            .block_loads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(load) = loads.get(key).and_then(Weak::upgrade) {
+            return load;
+        }
+        if loads.len() >= 4_096 {
+            loads.retain(|_, load| load.strong_count() != 0);
+        }
+        let load = Arc::new(Mutex::new(()));
+        loads.insert(key.to_owned(), Arc::downgrade(&load));
+        load
+    }
+
+    async fn read_sst_file_uncached(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        sequence: u64,
+        file: &ManifestFile,
+    ) -> EngineResult<Arc<SstTableBlock>> {
+        self.read_sst_file_from_storage(database_id, table_id, sequence, file)
+            .await
+            .map(|(block, _)| block)
+    }
+
+    async fn read_sst_file_from_storage(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        sequence: u64,
+        file: &ManifestFile,
+    ) -> EngineResult<(Arc<SstTableBlock>, usize)> {
         let encoded = self
             .storage
-            .read_object(&file.key)
+            .read_immutable_object(&file.key)
             .await
             .map_err(storage_error)?
             .data;
@@ -1175,11 +1580,7 @@ impl DurableState {
             .map_err(|error| EngineError::new("XX001", format!("decode SST: {error}")))?;
         validate_sst_block(&block, database_id, table_id, sequence, file)?;
         let block = Arc::new(block);
-        self.block_cache
-            .lock()
-            .await
-            .insert(file.key.clone(), block.clone(), payload_bytes);
-        Ok(block)
+        Ok((block, payload_bytes))
     }
 
     pub async fn mark_checkpoint_table_loaded(&self, database_id: Uuid, table_id: Uuid) {
@@ -1233,19 +1634,41 @@ impl DurableState {
         database_id: Uuid,
         runtime: &mut DatabaseRuntime,
     ) -> usize {
+        self.evict_checkpoint_rows(database_id, runtime, false)
+            .await
+    }
+
+    pub async fn evict_loaded_checkpoint_rows_if_idle(
+        &self,
+        database_id: Uuid,
+        runtime: &mut DatabaseRuntime,
+    ) -> usize {
+        self.evict_checkpoint_rows(database_id, runtime, true).await
+    }
+
+    async fn evict_checkpoint_rows(
+        &self,
+        database_id: Uuid,
+        runtime: &mut DatabaseRuntime,
+        loaded_only: bool,
+    ) -> usize {
         // A statement may need several lazy tables before it can register its MVCC snapshot.
-        // The load pin closes that interval; after snapshot registration the snapshot itself
-        // protects the restored checkpoint versions.
-        if self.checkpoint_load_active(database_id) || runtime.active_snapshot_count() != 0 {
+        // The load pin closes that interval. Once registered, only snapshots older than a
+        // table's checkpoint still require its pre-checkpoint runtime versions.
+        if self.checkpoint_load_active(database_id) {
             return 0;
         }
+        let oldest_snapshot = runtime.oldest_active_snapshot();
         let tables = self
             .lazy_tables
             .read()
             .await
             .iter()
             .filter_map(|((database, table), lazy)| {
-                (*database == database_id).then_some((*table, lazy.sequence))
+                (*database == database_id
+                    && (!loaded_only || !lazy.loaded_files.is_empty())
+                    && oldest_snapshot.is_none_or(|oldest| oldest >= lazy.sequence))
+                .then_some((*table, lazy.sequence))
             })
             .collect::<Vec<_>>();
         let mut evicted = 0;
@@ -1259,6 +1682,25 @@ impl DurableState {
             }
         }
         evicted
+    }
+
+    pub async fn evict_checkpoint_keys(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        keys: &[Key],
+        runtime: &mut DatabaseRuntime,
+    ) -> usize {
+        let sequence = self
+            .lazy_tables
+            .read()
+            .await
+            .get(&(database_id, table_id))
+            .filter(|lazy| lazy.loaded_files.is_empty())
+            .map(|lazy| lazy.sequence);
+        sequence.map_or(0, |sequence| {
+            runtime.evict_checkpoint_keys(table_id, sequence, keys)
+        })
     }
 
     pub async fn remove_checkpoint_table(&self, database_id: Uuid, table_id: Uuid) {
@@ -1397,6 +1839,29 @@ async fn restore_manifest(
     }
     verify_manifest_sst_objects(state, &manifest.files, &manifest.index_files).await?;
     let mut index_summaries = group_manifest_index_summaries(manifest, &tables)?;
+    for table_id in tables.keys() {
+        runtime.restore_checkpoint_row_count(
+            *table_id,
+            manifest
+                .table_row_counts
+                .get(&table_id.to_string())
+                .copied(),
+        );
+    }
+    for table_id in manifest.table_row_counts.keys() {
+        let table_id = Uuid::parse_str(table_id).map_err(|error| {
+            EngineError::new(
+                "XX001",
+                format!("invalid table id in manifest row counts: {error}"),
+            )
+        })?;
+        if !tables.contains_key(&table_id) {
+            return Err(EngineError::new(
+                "XX001",
+                "manifest row count references an unknown table",
+            ));
+        }
+    }
     let mut lazy_tables = state.lazy_tables.write().await;
     for (table_id, files) in tables {
         lazy_tables.insert(
@@ -1431,6 +1896,7 @@ fn group_manifest_files(
             || file.size_bytes == 0
             || file.min_key.is_some() != file.max_key.is_some()
             || (file.row_count == 0) != file.min_key.is_none()
+            || file.bloom_filter.is_empty() != (file.bloom_hashes == 0)
             || file
                 .min_key
                 .as_ref()
@@ -1700,11 +2166,68 @@ fn estimated_wal_bytes(batch: &WalBatch) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+fn checkpoint_wal_pointer(
+    sequence: u64,
+    head_sequence: u64,
+    head_wal: Option<&WalPointer>,
+    active_manifest: Option<&Manifest>,
+    batches: &[WalBatch],
+) -> EngineResult<Option<WalPointer>> {
+    if sequence == 0 {
+        return Ok(None);
+    }
+    let pointer = if sequence == head_sequence {
+        head_wal.cloned()
+    } else if active_manifest.is_some_and(|manifest| manifest.wal_sequence == sequence) {
+        active_manifest.and_then(|manifest| manifest.base_wal.clone())
+    } else {
+        let next_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| EngineError::new("XX001", "checkpoint sequence overflow"))?;
+        batches
+            .iter()
+            .find(|batch| batch.sequence == next_sequence)
+            .and_then(|batch| batch.previous.clone())
+    };
+    match pointer {
+        Some(pointer) if pointer.sequence == sequence => Ok(Some(pointer)),
+        _ => Err(EngineError::new(
+            "XX001",
+            "checkpoint WAL boundary is missing from the committed chain",
+        )),
+    }
+}
+
 fn loaded_checkpoint_block(block: &SstTableBlock) -> LoadedCheckpointBlock {
     LoadedCheckpointBlock {
         sequence: block.sequence,
         rows: block.rows.clone(),
         tombstones: block.tombstones.clone(),
+    }
+}
+
+fn loaded_checkpoint_keys(block: &SstTableBlock, keys: &[Key]) -> LoadedCheckpointBlock {
+    let keys = keys.iter().collect::<BTreeSet<_>>();
+    let mut rows = Vec::new();
+    let mut tombstones = Vec::new();
+    for key in keys {
+        if let Ok(position) = block
+            .rows
+            .binary_search_by(|(candidate, _)| candidate.cmp(key))
+        {
+            rows.push(block.rows[position].clone());
+        }
+        if let Ok(position) = block
+            .tombstones
+            .binary_search_by(|candidate| candidate.cmp(key))
+        {
+            tombstones.push(block.tombstones[position].clone());
+        }
+    }
+    LoadedCheckpointBlock {
+        sequence: block.sequence,
+        rows,
+        tombstones,
     }
 }
 
@@ -1725,6 +2248,11 @@ fn validate_sst_block(
     if u64::try_from(entry_count).ok() != Some(file.row_count) {
         return Err(EngineError::new("XX001", "SST entry count mismatch"));
     }
+    if block.rows.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        || block.tombstones.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(EngineError::new("XX001", "SST keys are not sorted"));
+    }
     let mut keys = HashSet::with_capacity(entry_count);
     for key in block
         .rows
@@ -1741,6 +2269,46 @@ fn validate_sst_block(
                 "SST key range, Bloom filter, or uniqueness mismatch",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_cached_sst_block(
+    block: &SstTableBlock,
+    database_id: Uuid,
+    table_id: Uuid,
+    manifest_sequence: u64,
+    file: &ManifestFile,
+) -> EngineResult<()> {
+    if block.database_id != database_id
+        || block.table_id != table_id
+        || block.sequence > manifest_sequence
+    {
+        return Err(EngineError::new("XX001", "SST metadata mismatch"));
+    }
+    let entry_count = block.rows.len().saturating_add(block.tombstones.len());
+    if u64::try_from(entry_count).ok() != Some(file.row_count) {
+        return Err(EngineError::new("XX001", "SST entry count mismatch"));
+    }
+    let min_key = block
+        .rows
+        .first()
+        .map(|(key, _)| &key.0)
+        .into_iter()
+        .chain(block.tombstones.first().map(|key| &key.0))
+        .min();
+    let max_key = block
+        .rows
+        .last()
+        .map(|(key, _)| &key.0)
+        .into_iter()
+        .chain(block.tombstones.last().map(|key| &key.0))
+        .max();
+    if min_key != file.min_key.as_ref() || max_key != file.max_key.as_ref() {
+        return Err(EngineError::new(
+            "XX001",
+            "SST key bounds do not match its manifest metadata",
+        ));
     }
     Ok(())
 }
@@ -1789,6 +2357,7 @@ fn validate_index_sst_block(
 fn manifest_file_contains(file: &ManifestFile, key: &[u8]) -> bool {
     file.min_key.as_deref().is_none_or(|minimum| key >= minimum)
         && file.max_key.as_deref().is_none_or(|maximum| key <= maximum)
+        && bloom_filter_might_contain(&file.bloom_filter, file.bloom_hashes, key)
 }
 
 fn manifest_index_file_contains(file: &ManifestIndexFile, key: &[u8]) -> bool {
@@ -1809,15 +2378,38 @@ fn manifest_index_summary_contains(summary: &ManifestIndexSummary, key: &[u8]) -
         && bloom_filter_might_contain(&summary.bloom_filter, summary.bloom_hashes, key)
 }
 
-fn encode_checkpoint_index_key(row: &Row, positions: &[usize]) -> EngineResult<Vec<u8>> {
-    let values = positions
-        .iter()
-        .map(|position| {
-            row.get(*position)
-                .ok_or_else(|| EngineError::new("XX001", "checkpoint row is narrower than index"))
-        })
-        .collect::<EngineResult<Vec<_>>>()?;
+fn encode_checkpoint_index_key(
+    row: &Row,
+    index: &CheckpointIndex,
+) -> EngineResult<Option<Vec<u8>>> {
+    let values = if index.key_expressions.is_empty() {
+        index
+            .column_positions
+            .iter()
+            .map(|position| {
+                row.get(*position).cloned().ok_or_else(|| {
+                    EngineError::new("XX001", "checkpoint row is narrower than index")
+                })
+            })
+            .collect::<EngineResult<Vec<_>>>()?
+    } else {
+        let mut context = EvalContext::empty();
+        for (column, value) in index.columns.iter().zip(row) {
+            context.bind_qualified(&index.table_name, &column.name, value);
+        }
+        if let Some(predicate) = &index.predicate
+            && context.evaluate(predicate)?.as_predicate()? != Some(true)
+        {
+            return Ok(None);
+        }
+        index
+            .key_expressions
+            .iter()
+            .map(|expression| context.evaluate(expression))
+            .collect::<EngineResult<Vec<_>>>()?
+    };
     serde_json::to_vec(&values)
+        .map(Some)
         .map_err(|error| EngineError::new("XX001", format!("encode checkpoint index key: {error}")))
 }
 
@@ -1832,8 +2424,11 @@ fn build_manifest_index_summaries(
         .map(|index| {
             let keys = rows
                 .iter()
-                .map(|(_, row)| encode_checkpoint_index_key(row, &index.column_positions))
-                .collect::<EngineResult<Vec<_>>>()?;
+                .map(|(_, row)| encode_checkpoint_index_key(row, index))
+                .collect::<EngineResult<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
             let bloom_hashes = 7;
             Ok(ManifestIndexSummary {
                 table_id: table_id.to_string(),
@@ -1867,6 +2462,8 @@ async fn recover_catalog_checkpoint(
         || file.level != 1
         || file.min_key.is_some()
         || file.max_key.is_some()
+        || !file.bloom_filter.is_empty()
+        || file.bloom_hashes != 0
         || file.row_count != 1
         || file.size_bytes == 0
         || !manifest.index_summaries.is_empty()
@@ -1878,7 +2475,7 @@ async fn recover_catalog_checkpoint(
         ));
     }
     let encoded = storage
-        .read_object(&file.key)
+        .read_immutable_object(&file.key)
         .await
         .map_err(storage_error)?
         .data;
@@ -2012,22 +2609,30 @@ mod sst_block_cache_tests {
     fn sst_block_cache_enforces_lru_bound_and_rejects_oversize() {
         let mut cache = SstBlockCache::new(8);
         let block = block();
-        cache.insert("a".to_owned(), block.clone(), 4);
-        cache.insert("b".to_owned(), block.clone(), 4);
+        cache.insert("a".to_owned(), "sum-a".to_owned(), block.clone(), 4);
+        cache.insert("b".to_owned(), "sum-b".to_owned(), block.clone(), 4);
         assert_eq!(cache.usage(), (8, 8));
 
-        assert!(cache.get("a").is_some());
-        cache.insert("c".to_owned(), block.clone(), 4);
-        assert!(cache.get("a").is_some(), "recently used entry should stay");
+        assert!(cache.get("a", "sum-a").is_some());
+        cache.insert("c".to_owned(), "sum-c".to_owned(), block.clone(), 4);
         assert!(
-            cache.get("b").is_none(),
+            cache.get("a", "sum-a").is_some(),
+            "recently used entry should stay"
+        );
+        assert!(
+            cache.get("b", "sum-b").is_none(),
             "least recently used entry should evict"
         );
-        assert!(cache.get("c").is_some());
+        assert!(cache.get("c", "sum-c").is_some());
         assert_eq!(cache.usage(), (8, 8));
 
-        cache.insert("oversize".to_owned(), block, 9);
-        assert!(cache.get("oversize").is_none());
+        assert!(
+            cache.get("a", "different-sum").is_none(),
+            "a cached object must not be reused for different manifest content"
+        );
+
+        cache.insert("oversize".to_owned(), "sum-oversize".to_owned(), block, 9);
+        assert!(cache.get("oversize", "sum-oversize").is_none());
         assert_eq!(cache.usage(), (8, 8));
     }
 }

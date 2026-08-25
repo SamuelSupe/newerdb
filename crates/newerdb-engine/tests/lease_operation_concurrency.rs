@@ -227,7 +227,7 @@ async fn renew_serializes_with_concurrent_commits_and_queries() {
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn checkpoint_activation_uses_latest_lease_after_concurrent_renewals() {
+async fn checkpoint_activation_preserves_concurrent_wal_tail_and_latest_lease() {
     let temp_fs = TempFs::new();
     let storage_config = StorageConfig::fs(temp_fs.path());
     InstanceStore::new(
@@ -267,7 +267,7 @@ async fn checkpoint_activation_uses_latest_lease_after_concurrent_renewals() {
     .await
     .expect("checkpoint rows should commit");
 
-    let gate = Arc::new(Barrier::new(2));
+    let gate = Arc::new(Barrier::new(3));
     let checkpoint_engine = Arc::clone(&engine);
     let checkpoint_gate = Arc::clone(&gate);
     let checkpoint = tokio::spawn(async move {
@@ -288,6 +288,24 @@ async fn checkpoint_activation_uses_latest_lease_after_concurrent_renewals() {
         }
         Ok::<(), EngineError>(())
     });
+    let writer_engine = Arc::clone(&engine);
+    let writer_gate = Arc::clone(&gate);
+    let writer = tokio::spawn(async move {
+        let mut session = writer_engine
+            .open_session(3, "NEWERDB", "test_user")
+            .await?;
+        writer_gate.wait().await;
+        for id in 100_i64..124 {
+            tokio::task::yield_now().await;
+            execute(
+                &writer_engine,
+                &mut session,
+                &format!("INSERT INTO checkpoint_rows VALUES ({id}, 'wal-tail-{id}')"),
+            )
+            .await?;
+        }
+        Ok::<(), EngineError>(())
+    });
     checkpoint
         .await
         .expect("checkpoint task should not panic")
@@ -296,6 +314,10 @@ async fn checkpoint_activation_uses_latest_lease_after_concurrent_renewals() {
         .await
         .expect("renewal task should not panic")
         .expect("renewal should succeed while checkpoint publishes");
+    writer
+        .await
+        .expect("concurrent writer task should not panic")
+        .expect("commits should continue while checkpoint SSTs are prepared");
     assert_eq!(engine.fencing_epoch().await, Some(1));
 
     let takeover_at = Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1;
@@ -337,5 +359,14 @@ async fn checkpoint_activation_uses_latest_lease_after_concurrent_renewals() {
         .await
         .expect("fresh node should restore checkpoint rows"),
     );
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 32);
+    let ids = rows
+        .iter()
+        .map(|row| match row.first() {
+            Some(Value::BigInt(id)) => *id,
+            other => panic!("expected BIGINT id, got {other:?}"),
+        })
+        .collect::<BTreeSet<_>>();
+    assert!((0_i64..8).all(|id| ids.contains(&id)));
+    assert!((100_i64..124).all(|id| ids.contains(&id)));
 }

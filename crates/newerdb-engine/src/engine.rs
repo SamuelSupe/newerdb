@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::{
     Catalog, ColumnDefinition, ColumnStatistics, DataType, DatabaseCatalog, DatabaseRuntime,
     EngineError, EngineResult, EvalContext, ForeignKeyAction, ForeignKeyDefinition, IndexCatalog,
-    IndexState, IsolationLevel, Key, Mutation, ReadRange, Row, TableCatalog, Transaction,
-    TransactionStatus, TriggerCatalog, Value, ViewCatalog,
+    IndexState, IsolationLevel, Key, Mutation, ReadRange, Row, TableCatalog, TableStatistics,
+    Transaction, TransactionStatus, TriggerCatalog, Value, ViewCatalog,
     durable::{
         BootstrapIdentity, CheckpointIndex, CheckpointLoadGuard, CheckpointTable, DurableState,
         LoadedCheckpointBlock,
@@ -56,6 +56,7 @@ pub enum StatementResult {
 enum InsertInput<'a> {
     Expressions(Option<&'a [Expr]>),
     Materialized(Row),
+    Prepared(Row),
 }
 
 struct PendingForeignKey {
@@ -63,6 +64,8 @@ struct PendingForeignKey {
     columns: Vec<String>,
     references: QualifiedName,
     referenced_columns: Vec<String>,
+    on_delete: newerdb_sql::ReferentialAction,
+    on_update: newerdb_sql::ReferentialAction,
 }
 
 struct PendingTableDefinition {
@@ -71,6 +74,12 @@ struct PendingTableDefinition {
     unique_constraints: Vec<Vec<String>>,
     checks: Vec<Expr>,
     foreign_keys: Vec<PendingForeignKey>,
+}
+
+enum PreparedAlterConstraint {
+    Unique(Vec<String>),
+    Check(Expr),
+    ForeignKey(ForeignKeyDefinition),
 }
 
 #[derive(Default)]
@@ -94,7 +103,7 @@ enum RowEvent<'a> {
 
 const GROUP_COMMIT_QUEUE_CAPACITY: usize = 1_024;
 const GROUP_COMMIT_MAX_TRANSACTIONS: usize = 64;
-const GROUP_COMMIT_DELAY: Duration = Duration::from_micros(250);
+const GROUP_COMMIT_DELAY: Duration = Duration::from_millis(2);
 
 #[derive(Debug)]
 struct CommitRequest {
@@ -124,6 +133,7 @@ struct CommitWorkerContext {
     database_id: Uuid,
     catalog: Arc<RwLock<Catalog>>,
     runtime: Arc<Mutex<DatabaseRuntime>>,
+    publication_gate: Arc<Mutex<()>>,
     durable: Option<Arc<DurableState>>,
     metrics: CommitMetrics,
 }
@@ -188,6 +198,14 @@ pub struct Session {
     pub username: String,
     pub transaction: Option<Transaction>,
     pub prepared: HashMap<String, String>,
+    transactional_ddl: Option<TransactionalDdl>,
+    transaction_data_statement: bool,
+}
+
+#[derive(Debug)]
+struct TransactionalDdl {
+    base_catalog: Catalog,
+    catalog: Catalog,
 }
 
 impl Session {
@@ -210,11 +228,12 @@ pub struct Engine {
     catalog: Arc<RwLock<Catalog>>,
     runtimes: RwLock<HashMap<Uuid, Arc<Mutex<DatabaseRuntime>>>>,
     commit_queues: RwLock<HashMap<Uuid, mpsc::Sender<CommitRequest>>>,
+    publication_gates: RwLock<HashMap<Uuid, Arc<Mutex<()>>>>,
     commit_metrics: CommitMetrics,
     durable: Option<Arc<DurableState>>,
     transaction_gate: Arc<RwLock<()>>,
     ddl_lock: Mutex<()>,
-    table_load_lock: Mutex<()>,
+    table_load_lock: RwLock<()>,
 }
 
 impl Engine {
@@ -236,11 +255,12 @@ impl Engine {
             catalog: Arc::new(RwLock::new(catalog)),
             runtimes: RwLock::new(runtimes),
             commit_queues: RwLock::new(HashMap::new()),
+            publication_gates: RwLock::new(HashMap::new()),
             commit_metrics: CommitMetrics::default(),
             durable: None,
             transaction_gate: Arc::new(RwLock::new(())),
             ddl_lock: Mutex::new(()),
-            table_load_lock: Mutex::new(()),
+            table_load_lock: RwLock::new(()),
         })
     }
 
@@ -260,11 +280,12 @@ impl Engine {
                     .collect(),
             ),
             commit_queues: RwLock::new(HashMap::new()),
+            publication_gates: RwLock::new(HashMap::new()),
             commit_metrics: CommitMetrics::default(),
             durable: Some(recovered.state),
             transaction_gate: Arc::new(RwLock::new(())),
             ddl_lock: Mutex::new(()),
-            table_load_lock: Mutex::new(()),
+            table_load_lock: RwLock::new(()),
         };
         engine.resume_pending_index_builds().await?;
         Ok(engine)
@@ -289,11 +310,12 @@ impl Engine {
                     .collect(),
             ),
             commit_queues: RwLock::new(HashMap::new()),
+            publication_gates: RwLock::new(HashMap::new()),
             commit_metrics: CommitMetrics::default(),
             durable: Some(recovered.state),
             transaction_gate: Arc::new(RwLock::new(())),
             ddl_lock: Mutex::new(()),
-            table_load_lock: Mutex::new(()),
+            table_load_lock: RwLock::new(()),
         };
         engine.resume_pending_index_builds().await?;
         Ok(engine)
@@ -307,6 +329,7 @@ impl Engine {
         self.checkpoint_all_inner(true).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn checkpoint_all_inner(&self, force_compaction: bool) -> EngineResult<()> {
         let Some(durable) = &self.durable else {
             return Err(EngineError::new(
@@ -319,56 +342,104 @@ impl Engine {
         let checkpointed_wal_bytes = durable.wal_tail_bytes();
         let catalog = self.catalog.read().await.clone();
         for database in catalog.databases.values() {
+            let publication_gate = self.publication_gate(database.id).await;
             let checkpoint_load = durable.pin_checkpoint_load(database.id);
-            let checkpoint_indexes: Vec<(Uuid, Vec<Uuid>)> = database
-                .schemas
-                .values()
-                .flat_map(|schema| schema.tables.values())
-                .map(|table| {
-                    (
-                        table.id,
-                        table
-                            .indexes
-                            .values()
-                            .filter(|index| index.state == IndexState::Ready)
-                            .map(|index| index.id)
-                            .collect(),
-                    )
-                })
-                .collect();
-            let table_ids = checkpoint_indexes
-                .iter()
-                .map(|(table_id, _)| *table_id)
-                .collect::<Vec<_>>();
-            let base_sequence = durable.checkpoint_base_sequence(database.id).await?;
-            let full_table_ids = if force_compaction {
-                table_ids.iter().copied().collect()
-            } else {
-                durable
-                    .checkpoint_full_table_ids(database.id, &checkpoint_indexes)
-                    .await
+            let capture = {
+                let _publication_guard = publication_gate.lock().await;
+                let checkpoint_indexes: Vec<(Uuid, Vec<Uuid>)> = database
+                    .schemas
+                    .values()
+                    .flat_map(|schema| schema.tables.values())
+                    .map(|table| {
+                        (
+                            table.id,
+                            table
+                                .indexes
+                                .values()
+                                .filter(|index| index.state == IndexState::Ready)
+                                .map(|index| index.id)
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                let table_ids = checkpoint_indexes
+                    .iter()
+                    .map(|(table_id, _)| *table_id)
+                    .collect::<Vec<_>>();
+                let base_sequence = durable.checkpoint_base_sequence(database.id).await?;
+                let mut full_table_ids = if force_compaction {
+                    table_ids.iter().copied().collect()
+                } else {
+                    durable
+                        .checkpoint_full_table_ids(database.id, &checkpoint_indexes)
+                        .await
+                };
+                let l0_compaction_table_ids = if force_compaction {
+                    HashSet::new()
+                } else {
+                    durable
+                        .checkpoint_l0_compaction_table_ids(database.id, &checkpoint_indexes)
+                        .await
+                };
+                let runtime_full_table_ids = durable
+                    .checkpoint_runtime_full_table_ids(database.id, &full_table_ids)
+                    .await;
+                for table_id in &runtime_full_table_ids {
+                    self.ensure_table_loaded(database.id, *table_id).await?;
+                }
+                let _table_load_guard = self.table_load_lock.write().await;
+                let runtime_handle = self.runtime(database.id).await?;
+                let runtime = runtime_handle.lock().await;
+                if runtime
+                    .oldest_active_snapshot()
+                    .is_some_and(|oldest| oldest < runtime.committed_sequence)
+                {
+                    // An older snapshot may still lazy-load rows from the previous manifest.
+                    // Keep that manifest's SSTs reachable until the snapshot is released.
+                    full_table_ids.retain(|table_id| runtime_full_table_ids.contains(table_id));
+                }
+                if base_sequence > runtime.committed_sequence {
+                    return Err(EngineError::new(
+                        "XX001",
+                        "active manifest is newer than the database runtime",
+                    ));
+                }
+                if base_sequence == runtime.committed_sequence
+                    && full_table_ids.is_empty()
+                    && l0_compaction_table_ids.is_empty()
+                {
+                    None
+                } else {
+                    let checkpoint_sequence = runtime.committed_sequence;
+                    let tables = checkpoint_tables(
+                        database,
+                        &runtime,
+                        base_sequence,
+                        &full_table_ids,
+                        &runtime_full_table_ids,
+                        &l0_compaction_table_ids,
+                    )?;
+                    Some((runtime_handle.clone(), checkpoint_sequence, tables))
+                }
             };
-            for table_id in &full_table_ids {
-                self.ensure_table_loaded(database.id, *table_id).await?;
-            }
-            let _table_load_guard = self.table_load_lock.lock().await;
-            let runtime = self.runtime(database.id).await?;
-            let mut runtime = runtime.lock().await;
-            if base_sequence > runtime.committed_sequence {
-                return Err(EngineError::new(
-                    "XX001",
-                    "active manifest is newer than the database runtime",
-                ));
-            }
-            if base_sequence == runtime.committed_sequence && full_table_ids.is_empty() {
-                drop(runtime);
+            let Some((runtime_handle, checkpoint_sequence, tables)) = capture else {
                 drop(checkpoint_load);
                 continue;
-            }
-            let tables = checkpoint_tables(database, &runtime, base_sequence, &full_table_ids)?;
-            durable
-                .checkpoint_database(database.id, runtime.committed_sequence, tables)
+            };
+            let prepared = durable
+                .prepare_checkpoint_database(database.id, checkpoint_sequence, tables)
                 .await?;
+            let _publication_guard = publication_gate.lock().await;
+            let _table_load_guard = self.table_load_lock.write().await;
+            durable.activate_checkpoint_database(prepared).await?;
+            let mut runtime = runtime_handle.lock().await;
+            if runtime.committed_sequence < checkpoint_sequence {
+                durable.fence().await;
+                return Err(EngineError::new(
+                    "XX001",
+                    "database runtime regressed during checkpoint publication",
+                ));
+            }
             drop(checkpoint_load);
             durable
                 .evict_checkpoint_rows_if_idle(database.id, &mut runtime)
@@ -470,6 +541,8 @@ impl Engine {
             username: username.to_uppercase(),
             transaction: None,
             prepared: HashMap::new(),
+            transactional_ddl: None,
+            transaction_data_statement: false,
         })
     }
 
@@ -560,6 +633,39 @@ impl Engine {
         statement: &Statement,
         parameters: &[Value],
     ) -> EngineResult<StatementResult> {
+        if session.transactional_ddl.is_some()
+            && !matches!(
+                statement.kind,
+                StatementKind::Commit(_)
+                    | StatementKind::Rollback(_)
+                    | StatementKind::CreateSchema(_)
+                    | StatementKind::CreateTable(_)
+                    | StatementKind::AlterTable(_)
+                    | StatementKind::CreateView(_)
+                    | StatementKind::DropView(_)
+                    | StatementKind::CreateTrigger(_)
+                    | StatementKind::DropTrigger(_)
+            )
+        {
+            return Err(EngineError::new(
+                "25001",
+                "transactional DDL cannot be mixed with data statements",
+            ));
+        }
+        if session.transaction.is_some()
+            && matches!(
+                statement.kind,
+                StatementKind::Merge(_)
+                    | StatementKind::Insert(_)
+                    | StatementKind::Select(_)
+                    | StatementKind::Update(_)
+                    | StatementKind::Delete(_)
+                    | StatementKind::Analyze(_)
+                    | StatementKind::Explain(_)
+            )
+        {
+            session.transaction_data_statement = true;
+        }
         match &statement.kind {
             StatementKind::Begin(begin) => {
                 if session.transaction.is_some() {
@@ -582,6 +688,8 @@ impl Engine {
                 let runtime = runtime.lock().await;
                 session.transaction =
                     Some(runtime.begin(isolation).with_execution_gate(execution_gate));
+                session.transactional_ddl = None;
+                session.transaction_data_statement = false;
                 Ok(command("BEGIN", 0))
             }
             StatementKind::Commit(commit) => {
@@ -592,7 +700,21 @@ impl Engine {
                     .transaction
                     .take()
                     .ok_or_else(|| EngineError::new("25P01", "no active transaction"))?;
-                self.commit(session.database_id, transaction).await?;
+                if let Some(ddl) = session.transactional_ddl.take() {
+                    if !transaction.mutations.is_empty() {
+                        return Err(EngineError::new(
+                            "25001",
+                            "transactional DDL cannot be mixed with data mutations",
+                        ));
+                    }
+                    self.commit_transactional_ddl(ddl).await?;
+                    drop(transaction);
+                    self.evict_checkpoint_rows_if_idle(session.database_id)
+                        .await?;
+                } else {
+                    self.commit(session.database_id, transaction).await?;
+                }
+                session.transaction_data_statement = false;
                 Ok(command("COMMIT", 0))
             }
             StatementKind::Rollback(rollback) => {
@@ -600,6 +722,11 @@ impl Engine {
                     return Err(EngineError::feature_not_supported("ROLLBACK AND CHAIN"));
                 }
                 if let Some(savepoint) = &rollback.to_savepoint {
+                    if session.transactional_ddl.is_some() {
+                        return Err(EngineError::feature_not_supported(
+                            "ROLLBACK TO SAVEPOINT with transactional DDL",
+                        ));
+                    }
                     session
                         .transaction
                         .as_mut()
@@ -612,25 +739,39 @@ impl Engine {
                         .take()
                         .ok_or_else(|| EngineError::new("25P01", "no active transaction"))?;
                     drop(transaction);
+                    session.transactional_ddl = None;
+                    session.transaction_data_statement = false;
                     self.evict_checkpoint_rows_if_idle(session.database_id)
                         .await?;
                     Ok(command("ROLLBACK", 0))
                 }
             }
             StatementKind::Savepoint(savepoint) => {
+                if session.transactional_ddl.is_some() {
+                    return Err(EngineError::feature_not_supported(
+                        "SAVEPOINT with transactional DDL",
+                    ));
+                }
                 session
                     .transaction
                     .as_mut()
                     .ok_or_else(|| EngineError::new("25P01", "no active transaction"))?
                     .savepoint(&savepoint.name.value)?;
+                session.transaction_data_statement = true;
                 Ok(command("SAVEPOINT", 0))
             }
             StatementKind::Release(release) => {
+                if session.transactional_ddl.is_some() {
+                    return Err(EngineError::feature_not_supported(
+                        "RELEASE SAVEPOINT with transactional DDL",
+                    ));
+                }
                 session
                     .transaction
                     .as_mut()
                     .ok_or_else(|| EngineError::new("25P01", "no active transaction"))?
                     .release_savepoint(&release.name.value)?;
+                session.transaction_data_statement = true;
                 Ok(command("RELEASE", 0))
             }
             StatementKind::CreateDatabase(create) => {
@@ -661,7 +802,9 @@ impl Engine {
                 self.drop_database(session, drop).await
             }
             StatementKind::CreateSchema(create) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_create_schema(session, create).await;
+                }
                 let _ddl_guard = self.ddl_lock.lock().await;
                 let mut next = self.catalog.read().await.clone();
                 let database = next.database_mut(&session.database_name)?;
@@ -680,7 +823,9 @@ impl Engine {
                 self.drop_schema(session, drop).await
             }
             StatementKind::CreateTable(create) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_create_table(session, create, parameters).await;
+                }
                 self.create_table(session, create, parameters).await
             }
             StatementKind::DropTable(drop) => {
@@ -688,7 +833,9 @@ impl Engine {
                 self.drop_table(session, drop).await
             }
             StatementKind::AlterTable(alter) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_alter_table(session, alter, parameters).await;
+                }
                 self.alter_table(session, alter, parameters).await
             }
             StatementKind::CreateIndex(create) => {
@@ -700,19 +847,27 @@ impl Engine {
                 self.drop_index(session, drop).await
             }
             StatementKind::CreateView(create) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_create_view(session, create).await;
+                }
                 self.create_view(session, create).await
             }
             StatementKind::DropView(drop) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_drop_view(session, drop).await;
+                }
                 self.drop_view(session, drop).await
             }
             StatementKind::CreateTrigger(create) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_create_trigger(session, create).await;
+                }
                 self.create_trigger(session, create).await
             }
             StatementKind::DropTrigger(drop) => {
-                Self::reject_ddl_transaction(session)?;
+                if session.transaction.is_some() {
+                    return self.stage_drop_trigger(session, drop).await;
+                }
                 self.drop_trigger(session, drop).await
             }
             StatementKind::Merge(merge) => {
@@ -758,21 +913,53 @@ impl Engine {
                 let catalog = self.catalog.read().await.clone();
                 let database_name = session.database_name.clone();
                 let target = resolve_table(&catalog, &database_name, &insert.table)?;
+                let prepared_rows = prepare_literal_insert_rows(target, insert, parameters)?;
+                let target_keys = if !target.primary_key.is_empty()
+                    && target.unique_constraints.is_empty()
+                    && !target
+                        .indexes
+                        .values()
+                        .any(|index| index.unique && index.state == IndexState::Ready)
+                    && target.triggers.is_empty()
+                {
+                    prepared_rows
+                        .as_ref()
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|row| row_key(target, row))
+                                .collect::<EngineResult<Vec<_>>>()
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
+                let target_id = target.id;
                 let mut table_ids =
-                    write_dependency_table_ids(&catalog, &database_name, target.id, false)?;
-                table_ids.insert(target.id);
+                    write_dependency_table_ids(&catalog, &database_name, target_id, false)?;
+                if target_keys.is_none() {
+                    table_ids.insert(target_id);
+                }
                 if let InsertSource::Query(query) = &insert.source {
                     table_ids.extend(crate::query::table_ids(&catalog, &database_name, query)?);
                 }
+                let target_loaded_fully = table_ids.contains(&target_id);
                 for table_id in table_ids {
                     self.ensure_table_loaded(session.database_id, table_id)
                         .await?;
+                }
+                if !target_loaded_fully {
+                    self.ensure_table_keys_loaded(
+                        session.database_id,
+                        target_id,
+                        target_keys.as_ref().expect("target keys were prepared"),
+                    )
+                    .await?;
                 }
                 self.execute_in_transaction(
                     session,
                     execution_gate,
                     checkpoint_load,
-                    |runtime, transaction| {
+                    move |runtime, transaction| {
                         let mut trigger_execution = TriggerExecution::default();
                         insert_rows(
                             &catalog,
@@ -781,6 +968,7 @@ impl Engine {
                             transaction,
                             insert,
                             parameters,
+                            prepared_rows,
                             None,
                             &mut trigger_execution,
                         )
@@ -801,6 +989,16 @@ impl Engine {
                     .map_or(table.name.as_str(), |alias| alias.value.as_str());
                 let mut full_tables =
                     write_dependency_table_ids(&catalog, &database_name, table.id, true)?;
+                for reference in &update.from {
+                    full_tables.extend(crate::query::table_ref_ids(
+                        &catalog,
+                        &database_name,
+                        reference,
+                    )?);
+                }
+                if !update.from.is_empty() {
+                    full_tables.insert(table.id);
+                }
                 let updates_primary_key = update.assignments.iter().any(|assignment| {
                     assignment.column.last().is_some_and(|column| {
                         table
@@ -809,7 +1007,13 @@ impl Engine {
                             .any(|key| key.eq_ignore_ascii_case(&column.value))
                     })
                 });
-                if !table.unique_constraints.is_empty() || updates_primary_key {
+                if !table.unique_constraints.is_empty()
+                    || table
+                        .indexes
+                        .values()
+                        .any(|index| index.unique && index.state == IndexState::Ready)
+                    || updates_primary_key
+                {
                     full_tables.insert(table.id);
                 }
                 for table_id in &full_tables {
@@ -882,8 +1086,18 @@ impl Engine {
                     .alias
                     .as_ref()
                     .map_or(table.name.as_str(), |alias| alias.value.as_str());
-                let full_tables =
+                let mut full_tables =
                     write_dependency_table_ids(&catalog, &database_name, table.id, true)?;
+                for reference in &delete.using {
+                    full_tables.extend(crate::query::table_ref_ids(
+                        &catalog,
+                        &database_name,
+                        reference,
+                    )?);
+                }
+                if !delete.using.is_empty() {
+                    full_tables.insert(table.id);
+                }
                 for table_id in &full_tables {
                     self.ensure_table_loaded(session.database_id, *table_id)
                         .await?;
@@ -1022,6 +1236,26 @@ impl Engine {
         Ok(())
     }
 
+    async fn evict_checkpoint_keys_if_idle(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        keys: &[Key],
+    ) -> EngineResult<()> {
+        let Some(durable) = &self.durable else {
+            return Ok(());
+        };
+        let runtime = self.runtime(database_id).await?;
+        let mut runtime = runtime.lock().await;
+        durable
+            .evict_checkpoint_keys(database_id, table_id, keys, &mut runtime)
+            .await;
+        durable
+            .evict_loaded_checkpoint_rows_if_idle(database_id, &mut runtime)
+            .await;
+        Ok(())
+    }
+
     fn pin_checkpoint_load(&self, database_id: Uuid) -> Option<CheckpointLoadGuard> {
         self.durable
             .as_ref()
@@ -1050,7 +1284,7 @@ impl Engine {
         let Some(durable) = &self.durable else {
             return Ok(());
         };
-        let _load_guard = self.table_load_lock.lock().await;
+        let _load_guard = self.table_load_lock.read().await;
         let Some(blocks) = durable.load_checkpoint_table(database_id, table_id).await? else {
             return Ok(());
         };
@@ -1070,12 +1304,22 @@ impl Engine {
         table_id: Uuid,
         key: &Key,
     ) -> EngineResult<()> {
+        self.ensure_table_keys_loaded(database_id, table_id, std::slice::from_ref(key))
+            .await
+    }
+
+    async fn ensure_table_keys_loaded(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        keys: &[Key],
+    ) -> EngineResult<()> {
         let Some(durable) = &self.durable else {
             return Ok(());
         };
-        let _load_guard = self.table_load_lock.lock().await;
-        let Some((blocks, files)) = durable
-            .load_checkpoint_key(database_id, table_id, key)
+        let _load_guard = self.table_load_lock.read().await;
+        let Some(blocks) = durable
+            .load_checkpoint_keys(database_id, table_id, keys)
             .await?
         else {
             return Ok(());
@@ -1083,10 +1327,6 @@ impl Engine {
         let runtime = self.runtime(database_id).await?;
         let mut runtime = runtime.lock().await;
         restore_checkpoint_blocks(&mut runtime, table_id, blocks)?;
-        drop(runtime);
-        durable
-            .mark_checkpoint_files_loaded(database_id, table_id, &files)
-            .await;
         Ok(())
     }
 
@@ -1111,7 +1351,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let _load_guard = self.table_load_lock.lock().await;
+        let _load_guard = self.table_load_lock.read().await;
         let Some((blocks, files)) = durable
             .load_checkpoint_index_summary(database_id, table_id, index_id, key)
             .await?
@@ -1148,6 +1388,7 @@ impl Engine {
             return Ok(sender);
         }
         let runtime = self.runtime(database_id).await?;
+        let publication_gate = self.publication_gate(database_id).await;
         let mut queues = self.commit_queues.write().await;
         if let Some(sender) = queues.get(&database_id).cloned() {
             return Ok(sender);
@@ -1159,12 +1400,25 @@ impl Engine {
                 database_id,
                 catalog: self.catalog.clone(),
                 runtime,
+                publication_gate,
                 durable: self.durable.clone(),
                 metrics: self.commit_metrics.clone(),
             },
             receiver,
         ));
         Ok(sender)
+    }
+
+    async fn publication_gate(&self, database_id: Uuid) -> Arc<Mutex<()>> {
+        if let Some(gate) = self.publication_gates.read().await.get(&database_id) {
+            return gate.clone();
+        }
+        self.publication_gates
+            .write()
+            .await
+            .entry(database_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     async fn execute_in_transaction<F>(
@@ -1217,6 +1471,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn select(
         &self,
         session: &mut Session,
@@ -1228,12 +1483,34 @@ impl Engine {
         let checkpoint_load = self.pin_checkpoint_load(session.database_id);
         let catalog = self.catalog.read().await;
         let table_ids = crate::query::table_ids(&catalog, &session.database_name, query)?;
+        let count_star_table = session
+            .transaction
+            .is_none()
+            .then(|| crate::query::count_star_table_id(&catalog, &session.database_name, query));
         let access =
             crate::query::query_access_path(&catalog, &session.database_name, query, parameters)?;
+        let point_access = match &access {
+            Some(crate::query::QueryAccessPath::Primary { table_id, key, .. }) => {
+                Some((*table_id, key.clone()))
+            }
+            _ => None,
+        };
         drop(catalog);
         let runtime = self.runtime(session.database_id).await?;
+        let count_star_table = if let Some(table_id) = count_star_table.flatten() {
+            runtime
+                .lock()
+                .await
+                .current_row_count(table_id)
+                .map(|_| table_id)
+        } else {
+            None
+        };
         let index_read_sequence = self.checkpoint_read_sequence(session).await?;
         for table_id in table_ids {
+            if count_star_table == Some(table_id) {
+                continue;
+            }
             match &access {
                 Some(crate::query::QueryAccessPath::Primary {
                     table_id: access_table,
@@ -1297,8 +1574,13 @@ impl Engine {
         drop(runtime_guard);
         if owned_transaction.is_some() {
             drop(owned_transaction);
-            self.evict_checkpoint_rows_if_idle(session.database_id)
-                .await?;
+            if let Some((table_id, key)) = point_access {
+                self.evict_checkpoint_keys_if_idle(session.database_id, table_id, &[key])
+                    .await?;
+            } else {
+                self.evict_checkpoint_rows_if_idle(session.database_id)
+                    .await?;
+            }
         }
         result
     }
@@ -1600,26 +1882,44 @@ impl Engine {
         {
             return Ok(command("CREATE TABLE", 0));
         }
+        let PendingTableDefinition {
+            columns,
+            primary_key,
+            unique_constraints,
+            checks,
+            foreign_keys: pending_foreign_keys,
+        } = definition;
         let foreign_keys = resolve_foreign_keys(
             &next,
             &session.database_name,
             &schema_name,
             &table_name,
-            &definition.columns,
-            definition.foreign_keys,
+            &columns,
+            &primary_key,
+            &unique_constraints,
+            pending_foreign_keys,
         )?;
         let database = next.database_mut(&session.database_name)?;
         let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
             EngineError::new("3F000", format!("schema {schema_name} does not exist"))
         })?;
-        schema.create_table(
+        let table_id = schema.create_table(
             &table_name,
-            definition.columns,
-            definition.primary_key,
-            definition.unique_constraints,
-            definition.checks,
+            columns,
+            primary_key,
+            unique_constraints,
+            checks,
             foreign_keys,
         )?;
+        let table = schema
+            .tables
+            .get_mut(&table_name)
+            .expect("table was just created");
+        for foreign_key in &mut table.foreign_keys {
+            if foreign_key.referenced_table.is_nil() {
+                foreign_key.referenced_table = table_id;
+            }
+        }
         database.schema_version += 1;
         if let Some(durable) = &self.durable {
             durable.commit_catalog(&next).await?;
@@ -1658,6 +1958,7 @@ impl Engine {
         *self.catalog.write().await = next;
         self.runtimes.write().await.remove(&database.id);
         self.commit_queues.write().await.remove(&database.id);
+        self.publication_gates.write().await.remove(&database.id);
         Ok(command("DROP DATABASE", 0))
     }
 
@@ -1792,6 +2093,7 @@ impl Engine {
         Ok(command("DROP TABLE", 0))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn alter_table(
         &self,
         session: &Session,
@@ -1803,12 +2105,62 @@ impl Engine {
         let _transaction_barrier = if matches!(
             alter.action,
             newerdb_sql::AlterTableAction::RenameTable { .. }
+                | newerdb_sql::AlterTableAction::RenameColumn { .. }
+                | newerdb_sql::AlterTableAction::AddConstraint(_)
+                | newerdb_sql::AlterTableAction::DropConstraint { .. }
         ) {
             Some(self.transaction_gate.clone().write_owned().await)
         } else {
             None
         };
         let mut next = self.catalog.read().await.clone();
+        let prepared_constraint =
+            if let newerdb_sql::AlterTableAction::AddConstraint(constraint) = &alter.action {
+                let target = resolve_table(&next, &session.database_name, &alter.name)?;
+                self.ensure_table_loaded(session.database_id, target.id)
+                    .await?;
+                let runtime = self.runtime(session.database_id).await?;
+                let runtime = runtime.lock().await;
+                Some(prepare_alter_constraint(
+                    &next,
+                    &session.database_name,
+                    &schema_name,
+                    &table_name,
+                    target,
+                    constraint,
+                    &runtime,
+                )?)
+            } else {
+                None
+            };
+        if matches!(
+            alter.action,
+            newerdb_sql::AlterTableAction::RenameColumn { .. }
+        ) {
+            let target = resolve_table(&next, &session.database_name, &alter.name)?;
+            let target_id = target.id;
+            if !target.triggers.is_empty() {
+                return Err(EngineError::new(
+                    "2BP01",
+                    "drop dependent triggers before renaming this column",
+                ));
+            }
+            for view in next
+                .database(&session.database_name)?
+                .schemas
+                .values()
+                .flat_map(|schema| schema.views.values())
+            {
+                if crate::query::table_ids(&next, &session.database_name, &view.query)?
+                    .contains(&target_id)
+                {
+                    return Err(EngineError::new(
+                        "2BP01",
+                        "drop dependent views before renaming this column",
+                    ));
+                }
+            }
+        }
         let database = next.database_mut(&session.database_name)?;
         let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
             EngineError::new("3F000", format!("schema {schema_name} does not exist"))
@@ -1856,7 +2208,125 @@ impl Engine {
                 table.schema_version += 1;
                 schema.tables.insert(new_name, table);
             }
-            _ => {
+            newerdb_sql::AlterTableAction::RenameColumn { old_name, new_name } => {
+                let table = schema.tables.get_mut(&table_name).ok_or_else(|| {
+                    EngineError::new(
+                        "42P01",
+                        format!("table {schema_name}.{table_name} does not exist"),
+                    )
+                })?;
+                let old_name = old_name.value.to_uppercase();
+                let new_name = new_name.value.to_uppercase();
+                if table
+                    .columns
+                    .iter()
+                    .any(|column| column.name.eq_ignore_ascii_case(&new_name))
+                {
+                    return Err(EngineError::new("42701", "column already exists"));
+                }
+                let position = column_index(table, &old_name)?;
+                table.columns[position].name.clone_from(&new_name);
+                if let Some(statistics) = table.statistics.columns.remove(&old_name) {
+                    table
+                        .statistics
+                        .columns
+                        .insert(new_name.clone(), statistics);
+                }
+                rename_column_list(&mut table.primary_key, &old_name, &new_name);
+                for constraint in &mut table.unique_constraints {
+                    rename_column_list(constraint, &old_name, &new_name);
+                }
+                for foreign_key in &mut table.foreign_keys {
+                    rename_column_list(&mut foreign_key.columns, &old_name, &new_name);
+                }
+                for check in &mut table.checks {
+                    rename_expression_column(check, &table_name, &old_name, &new_name);
+                }
+                for index in table.indexes.values_mut() {
+                    rename_column_list(&mut index.columns, &old_name, &new_name);
+                    for expression in &mut index.key_expressions {
+                        rename_expression_column(expression, &table_name, &old_name, &new_name);
+                    }
+                    if let Some(predicate) = &mut index.predicate {
+                        rename_expression_column(predicate, &table_name, &old_name, &new_name);
+                    }
+                }
+                let target_id = table.id;
+                table.schema_version += 1;
+                for candidate in database
+                    .schemas
+                    .values_mut()
+                    .flat_map(|schema| schema.tables.values_mut())
+                {
+                    for foreign_key in &mut candidate.foreign_keys {
+                        if foreign_key.referenced_table == target_id {
+                            rename_column_list(
+                                &mut foreign_key.referenced_columns,
+                                &old_name,
+                                &new_name,
+                            );
+                        }
+                    }
+                }
+            }
+            newerdb_sql::AlterTableAction::AddConstraint(_) => {
+                let table = schema.tables.get_mut(&table_name).ok_or_else(|| {
+                    EngineError::new(
+                        "42P01",
+                        format!("table {schema_name}.{table_name} does not exist"),
+                    )
+                })?;
+                match prepared_constraint.expect("constraint was prepared") {
+                    PreparedAlterConstraint::Unique(columns) => {
+                        if table
+                            .unique_constraints
+                            .iter()
+                            .any(|existing| same_column_list(existing, &columns))
+                        {
+                            return Err(EngineError::new("42710", "constraint already exists"));
+                        }
+                        table.unique_constraints.push(columns);
+                    }
+                    PreparedAlterConstraint::Check(expression) => {
+                        table.checks.push(expression);
+                    }
+                    PreparedAlterConstraint::ForeignKey(foreign_key) => {
+                        if table
+                            .foreign_keys
+                            .iter()
+                            .any(|existing| existing.name == foreign_key.name)
+                        {
+                            return Err(EngineError::new("42710", "constraint already exists"));
+                        }
+                        table.foreign_keys.push(foreign_key);
+                    }
+                }
+                table.schema_version += 1;
+            }
+            newerdb_sql::AlterTableAction::DropConstraint {
+                if_exists, name, ..
+            } => {
+                let table = schema.tables.get_mut(&table_name).ok_or_else(|| {
+                    EngineError::new(
+                        "42P01",
+                        format!("table {schema_name}.{table_name} does not exist"),
+                    )
+                })?;
+                let before = table.foreign_keys.len();
+                table
+                    .foreign_keys
+                    .retain(|foreign_key| !foreign_key.name.eq_ignore_ascii_case(&name.value));
+                if table.foreign_keys.len() == before {
+                    if *if_exists {
+                        return Ok(command("ALTER TABLE", 0));
+                    }
+                    return Err(EngineError::feature_not_supported(
+                        "DROP CONSTRAINT currently addresses named foreign keys",
+                    ));
+                }
+                table.schema_version += 1;
+            }
+            newerdb_sql::AlterTableAction::DropColumn { .. } => {
                 return Err(EngineError::feature_not_supported(
                     "this ALTER TABLE action is not online-safe in this build",
                 ));
@@ -1909,6 +2379,10 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    pub async fn maintain_pending_indexes(&self) -> EngineResult<()> {
+        self.resume_pending_index_builds().await
     }
 
     async fn remove_failed_index(
@@ -1971,7 +2445,7 @@ impl Engine {
         let runtime = self.runtime(database_id).await?;
         let runtime = runtime.lock().await;
         let mut completed = self.catalog.read().await.clone();
-        let (unique, columns) = {
+        let index_definition = {
             let database = completed
                 .databases
                 .values()
@@ -1983,16 +2457,21 @@ impl Engine {
                 .values()
                 .find(|index| index.id == index_id)
                 .ok_or_else(|| EngineError::new("42704", "index build does not exist"))?;
-            (index.unique, index.columns.clone())
+            index.clone()
         };
-        let validation = unique
+        let validation = index_definition
+            .unique
             .then(|| {
                 let database = completed
                     .databases
                     .values()
                     .find(|database| database.id == database_id)
                     .expect("index database was resolved");
-                validate_existing_unique(table_by_id(database, table_id)?, &columns, &runtime)
+                validate_existing_unique_index(
+                    table_by_id(database, table_id)?,
+                    &index_definition,
+                    &runtime,
+                )
             })
             .transpose();
         let database = database_by_id_mut(&mut completed, database_id)?;
@@ -2013,9 +2492,11 @@ impl Engine {
                 && !table
                     .unique_constraints
                     .iter()
-                    .any(|constraint| same_column_list(constraint, &columns))
+                    .any(|constraint| same_column_list(constraint, &index_definition.columns))
             {
-                table.unique_constraints.push(columns);
+                table
+                    .unique_constraints
+                    .push(index_definition.columns.clone());
             }
             table.schema_version = table
                 .schema_version
@@ -2036,14 +2517,12 @@ impl Engine {
         validation.map(|_| ())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn create_index(
         &self,
         session: &Session,
         create: &newerdb_sql::CreateIndex,
     ) -> EngineResult<StatementResult> {
-        if create.predicate.is_some() {
-            return Err(EngineError::feature_not_supported("partial indexes"));
-        }
         let (table_schema, _) = schema_and_object(&create.table)?;
         let index_name = create
             .name
@@ -2068,28 +2547,37 @@ impl Engine {
             return Err(EngineError::new("42P07", "index already exists"));
         }
         let table_id = table.id;
-        let columns = create
-            .keys
-            .iter()
-            .map(|key| match &key.expression.kind {
-                ExprKind::Identifier(identifier) => Ok(identifier.value.clone()),
-                ExprKind::QualifiedName(name) => name
-                    .last()
-                    .map(|identifier| identifier.value.clone())
-                    .ok_or_else(|| EngineError::new("42601", "index key is empty")),
-                _ => Err(EngineError::feature_not_supported("expression index keys")),
-            })
-            .collect::<EngineResult<Vec<_>>>()?;
-        if columns.is_empty() {
+        if create.keys.is_empty() {
             return Err(EngineError::new(
                 "42601",
                 "index must contain at least one key",
             ));
         }
+        for key in &create.keys {
+            validate_index_expression(table, &key.expression)?;
+        }
+        if let Some(predicate) = &create.predicate {
+            validate_index_expression(table, predicate)?;
+        }
+        let columns = create
+            .keys
+            .iter()
+            .map(|key| match &key.expression.kind {
+                ExprKind::Identifier(identifier) => Some(identifier.value.clone()),
+                ExprKind::QualifiedName(name) => name
+                    .last()
+                    .map(|identifier| identifier.value.clone())
+                    .filter(|_| name.parts.len() <= 2),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
         for column in &columns {
             column_index(table, column)?;
         }
         let enforces_unique = create.unique
+            && create.predicate.is_none()
+            && columns.len() == create.keys.len()
             && !table
                 .unique_constraints
                 .iter()
@@ -2111,6 +2599,12 @@ impl Engine {
                 id: index_id,
                 name: index_name,
                 columns,
+                key_expressions: create
+                    .keys
+                    .iter()
+                    .map(|key| key.expression.clone())
+                    .collect(),
+                predicate: create.predicate.clone(),
                 unique: create.unique,
                 enforces_unique,
                 state: IndexState::Building,
@@ -2122,6 +2616,9 @@ impl Engine {
             durable.commit_catalog(&next).await?;
         }
         *self.catalog.write().await = next;
+        if create.concurrently {
+            return Ok(command("CREATE INDEX", 0));
+        }
         if let Err(error) = self
             .finish_index_build(session.database_id, table_id, index_id)
             .await
@@ -2259,11 +2756,6 @@ impl Engine {
         session: &Session,
         create: &CreateTrigger,
     ) -> EngineResult<StatementResult> {
-        if create.granularity != TriggerGranularity::Row {
-            return Err(EngineError::feature_not_supported(
-                "only FOR EACH ROW triggers are supported",
-            ));
-        }
         validate_trigger_definition(create)?;
         let (table_schema, table_name) = schema_and_object(&create.table)?;
         let (trigger_schema, trigger_name) = trigger_schema_and_name(&create.name, &table_schema)?;
@@ -2350,6 +2842,334 @@ impl Engine {
         Ok(command("DROP TRIGGER", 0))
     }
 
+    async fn stage_catalog_change(
+        &self,
+        session: &mut Session,
+        apply: impl FnOnce(&mut Catalog) -> EngineResult<StatementResult>,
+    ) -> EngineResult<StatementResult> {
+        if session.transaction_data_statement {
+            return Err(EngineError::new(
+                "25001",
+                "transactional DDL cannot follow a data statement",
+            ));
+        }
+        let (base_catalog, mut catalog) = if let Some(ddl) = &session.transactional_ddl {
+            (ddl.base_catalog.clone(), ddl.catalog.clone())
+        } else {
+            let catalog = self.catalog.read().await.clone();
+            (catalog.clone(), catalog)
+        };
+        let result = apply(&mut catalog)?;
+        session.transactional_ddl = Some(TransactionalDdl {
+            base_catalog,
+            catalog,
+        });
+        Ok(result)
+    }
+
+    async fn commit_transactional_ddl(&self, ddl: TransactionalDdl) -> EngineResult<()> {
+        let _ddl_guard = self.ddl_lock.lock().await;
+        let current = self.catalog.read().await.clone();
+        let current_bytes = serde_json::to_vec(&current)
+            .map_err(|error| EngineError::new("XX001", format!("encode catalog: {error}")))?;
+        let base_bytes = serde_json::to_vec(&ddl.base_catalog)
+            .map_err(|error| EngineError::new("XX001", format!("encode catalog: {error}")))?;
+        if current_bytes != base_bytes {
+            return Err(EngineError::serialization_failure(
+                "catalog changed while transactional DDL was pending",
+            ));
+        }
+        self.publish_catalog(ddl.catalog).await
+    }
+
+    async fn stage_create_schema(
+        &self,
+        session: &mut Session,
+        create: &newerdb_sql::CreateSchema,
+    ) -> EngineResult<StatementResult> {
+        let database_name = session.database_name.clone();
+        self.stage_catalog_change(session, |catalog| {
+            let database = catalog.database_mut(&database_name)?;
+            if create.if_not_exists && database.schemas.contains_key(&create.name.value) {
+                return Ok(command("CREATE SCHEMA", 0));
+            }
+            database.create_schema(&create.name.value)?;
+            Ok(command("CREATE SCHEMA", 0))
+        })
+        .await
+    }
+
+    async fn stage_create_table(
+        &self,
+        session: &mut Session,
+        create: &CreateTable,
+        parameters: &[Value],
+    ) -> EngineResult<StatementResult> {
+        let database_name = session.database_name.clone();
+        let (schema_name, table_name) = schema_and_object(&create.name)?;
+        let definition = build_table_definition(create, parameters)?;
+        self.stage_catalog_change(session, move |catalog| {
+            if create.if_not_exists
+                && catalog
+                    .database(&database_name)?
+                    .schemas
+                    .get(&schema_name)
+                    .is_some_and(|schema| schema.tables.contains_key(&table_name))
+            {
+                return Ok(command("CREATE TABLE", 0));
+            }
+            let PendingTableDefinition {
+                columns,
+                primary_key,
+                unique_constraints,
+                checks,
+                foreign_keys: pending_foreign_keys,
+            } = definition;
+            let foreign_keys = resolve_foreign_keys(
+                catalog,
+                &database_name,
+                &schema_name,
+                &table_name,
+                &columns,
+                &primary_key,
+                &unique_constraints,
+                pending_foreign_keys,
+            )?;
+            let database = catalog.database_mut(&database_name)?;
+            let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
+                EngineError::new("3F000", format!("schema {schema_name} does not exist"))
+            })?;
+            let table_id = schema.create_table(
+                &table_name,
+                columns,
+                primary_key,
+                unique_constraints,
+                checks,
+                foreign_keys,
+            )?;
+            let table = schema
+                .tables
+                .get_mut(&table_name)
+                .expect("table was just created");
+            for foreign_key in &mut table.foreign_keys {
+                if foreign_key.referenced_table.is_nil() {
+                    foreign_key.referenced_table = table_id;
+                }
+            }
+            database.schema_version += 1;
+            Ok(command("CREATE TABLE", 0))
+        })
+        .await
+    }
+
+    async fn stage_alter_table(
+        &self,
+        session: &mut Session,
+        alter: &newerdb_sql::AlterTable,
+        parameters: &[Value],
+    ) -> EngineResult<StatementResult> {
+        let newerdb_sql::AlterTableAction::AddColumn {
+            if_not_exists,
+            column,
+        } = &alter.action
+        else {
+            return Err(EngineError::feature_not_supported(
+                "transactional ALTER TABLE supports ADD COLUMN only",
+            ));
+        };
+        let database_name = session.database_name.clone();
+        let (schema_name, table_name) = schema_and_object(&alter.name)?;
+        let definition = online_column_definition(column, parameters)?;
+        self.stage_catalog_change(session, move |catalog| {
+            let database = catalog.database_mut(&database_name)?;
+            let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
+                EngineError::new("3F000", format!("schema {schema_name} does not exist"))
+            })?;
+            let table = schema.tables.get_mut(&table_name).ok_or_else(|| {
+                EngineError::new(
+                    "42P01",
+                    format!("table {schema_name}.{table_name} does not exist"),
+                )
+            })?;
+            if table
+                .columns
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&definition.name))
+            {
+                if *if_not_exists {
+                    return Ok(command("ALTER TABLE", 0));
+                }
+                return Err(EngineError::new("42701", "column already exists"));
+            }
+            table.columns.push(definition);
+            table.schema_version += 1;
+            database.schema_version += 1;
+            Ok(command("ALTER TABLE", 0))
+        })
+        .await
+    }
+
+    async fn stage_create_view(
+        &self,
+        session: &mut Session,
+        create: &newerdb_sql::CreateView,
+    ) -> EngineResult<StatementResult> {
+        let database_name = session.database_name.clone();
+        let (schema_name, view_name) = schema_and_object(&create.name)?;
+        self.stage_catalog_change(session, move |catalog| {
+            let mut column_names = HashSet::new();
+            for column in &create.columns {
+                if !column_names.insert(column.value.to_uppercase()) {
+                    return Err(EngineError::new("42701", "duplicate view column name"));
+                }
+            }
+            let database = catalog.database_mut(&database_name)?;
+            let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
+                EngineError::new("3F000", format!("schema {schema_name} does not exist"))
+            })?;
+            if schema.tables.contains_key(&view_name) {
+                return Err(EngineError::new(
+                    "42P07",
+                    "a table already uses the view name",
+                ));
+            }
+            if schema.views.contains_key(&view_name) && !create.or_replace {
+                return Err(EngineError::new("42P07", "view already exists"));
+            }
+            let id = schema
+                .views
+                .get(&view_name)
+                .map_or_else(Uuid::now_v7, |view| view.id);
+            schema.views.insert(
+                view_name.clone(),
+                ViewCatalog {
+                    id,
+                    name: view_name,
+                    columns: create
+                        .columns
+                        .iter()
+                        .map(|column| column.value.clone())
+                        .collect(),
+                    query: (*create.query).clone(),
+                },
+            );
+            database.schema_version += 1;
+            Ok(command("CREATE VIEW", 0))
+        })
+        .await
+    }
+
+    async fn stage_drop_view(
+        &self,
+        session: &mut Session,
+        drop: &newerdb_sql::DropView,
+    ) -> EngineResult<StatementResult> {
+        let database_name = session.database_name.clone();
+        let (schema_name, view_name) = schema_and_object(&drop.name)?;
+        self.stage_catalog_change(session, move |catalog| {
+            let database = catalog.database_mut(&database_name)?;
+            let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
+                EngineError::new("3F000", format!("schema {schema_name} does not exist"))
+            })?;
+            if schema.views.remove(&view_name).is_none() {
+                if drop.if_exists {
+                    return Ok(command("DROP VIEW", 0));
+                }
+                return Err(EngineError::new("42P01", "view does not exist"));
+            }
+            database.schema_version += 1;
+            Ok(command("DROP VIEW", 0))
+        })
+        .await
+    }
+
+    async fn stage_create_trigger(
+        &self,
+        session: &mut Session,
+        create: &CreateTrigger,
+    ) -> EngineResult<StatementResult> {
+        validate_trigger_definition(create)?;
+        let database_name = session.database_name.clone();
+        let (table_schema, table_name) = schema_and_object(&create.table)?;
+        let (trigger_schema, trigger_name) = trigger_schema_and_name(&create.name, &table_schema)?;
+        if trigger_schema != table_schema {
+            return Err(EngineError::new(
+                "3F000",
+                "trigger and target table must use the same schema",
+            ));
+        }
+        self.stage_catalog_change(session, move |catalog| {
+            let database = catalog.database_mut(&database_name)?;
+            let creation_sequence = database.schema_version.saturating_add(1);
+            let schema = database.schemas.get_mut(&table_schema).ok_or_else(|| {
+                EngineError::new("3F000", format!("schema {table_schema} does not exist"))
+            })?;
+            if schema
+                .tables
+                .values()
+                .any(|table| table.triggers.contains_key(&trigger_name))
+            {
+                return Err(EngineError::new("42710", "trigger already exists"));
+            }
+            let table = schema.tables.get_mut(&table_name).ok_or_else(|| {
+                EngineError::new(
+                    "42P01",
+                    format!("table {table_schema}.{table_name} does not exist"),
+                )
+            })?;
+            for event in &create.events {
+                if let TriggerEvent::Update { columns } = event {
+                    for column in columns {
+                        column_index(table, &column.value)?;
+                    }
+                }
+            }
+            table.triggers.insert(
+                trigger_name.clone(),
+                TriggerCatalog {
+                    id: Uuid::now_v7(),
+                    name: trigger_name,
+                    creation_sequence,
+                    definition: create.clone(),
+                },
+            );
+            table.schema_version += 1;
+            database.schema_version = creation_sequence;
+            Ok(command("CREATE TRIGGER", 0))
+        })
+        .await
+    }
+
+    async fn stage_drop_trigger(
+        &self,
+        session: &mut Session,
+        drop: &DropTrigger,
+    ) -> EngineResult<StatementResult> {
+        let database_name = session.database_name.clone();
+        let (schema_name, trigger_name) = schema_and_object(&drop.name)?;
+        self.stage_catalog_change(session, move |catalog| {
+            let database = catalog.database_mut(&database_name)?;
+            let schema = database.schemas.get_mut(&schema_name).ok_or_else(|| {
+                EngineError::new("3F000", format!("schema {schema_name} does not exist"))
+            })?;
+            let Some(table) = schema
+                .tables
+                .values_mut()
+                .find(|table| table.triggers.contains_key(&trigger_name))
+            else {
+                if drop.if_exists {
+                    return Ok(command("DROP TRIGGER", 0));
+                }
+                return Err(EngineError::new("42704", "trigger does not exist"));
+            };
+            table.triggers.remove(&trigger_name);
+            table.schema_version += 1;
+            database.schema_version += 1;
+            Ok(command("DROP TRIGGER", 0))
+        })
+        .await
+    }
+
     fn reject_ddl_transaction(session: &Session) -> EngineResult<()> {
         if session.transaction.is_some() {
             return Err(EngineError::feature_not_supported(
@@ -2384,8 +3204,14 @@ fn checkpoint_tables(
     runtime: &DatabaseRuntime,
     base_sequence: u64,
     full_table_ids: &HashSet<Uuid>,
+    runtime_full_table_ids: &HashSet<Uuid>,
+    l0_compaction_table_ids: &HashSet<Uuid>,
 ) -> EngineResult<Vec<CheckpointTable>> {
-    let mut full_rows = runtime.checkpoint_rows();
+    let mut full_rows = if runtime_full_table_ids.is_empty() {
+        HashMap::new()
+    } else {
+        runtime.checkpoint_rows()
+    };
     let mut changes = runtime.checkpoint_changes_after(base_sequence);
     database
         .schemas
@@ -2404,10 +3230,14 @@ fn checkpoint_tables(
                             .iter()
                             .map(|column| column_index(table, column))
                             .collect::<EngineResult<Vec<_>>>()?,
+                        table_name: table.name.clone(),
+                        columns: table.columns.clone(),
+                        key_expressions: index.key_expressions.clone(),
+                        predicate: index.predicate.clone(),
                     })
                 })
                 .collect::<EngineResult<Vec<_>>>()?;
-            let full_rows = full_table_ids
+            let full_rows = runtime_full_table_ids
                 .contains(&table.id)
                 .then(|| {
                     full_rows
@@ -2430,7 +3260,11 @@ fn checkpoint_tables(
                 .collect::<EngineResult<Vec<_>>>()?;
             Ok(CheckpointTable {
                 table_id: table.id,
+                row_count: runtime.current_row_count(table.id),
                 full_rows,
+                compact: full_table_ids.contains(&table.id)
+                    && !runtime_full_table_ids.contains(&table.id),
+                compact_l0: l0_compaction_table_ids.contains(&table.id),
                 changes,
                 indexes,
             })
@@ -2457,6 +3291,7 @@ async fn run_commit_worker(
 }
 
 async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<CommitRequest>) {
+    let _publication_guard = context.publication_gate.lock().await;
     let mut runtime = context.runtime.lock().await;
     let catalog = context.catalog.read().await.clone();
     let base_sequence = runtime.committed_sequence;
@@ -2493,28 +3328,35 @@ async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<Commi
         return;
     }
     let transaction_count = accepted.len();
+    let wal_transactions = accepted
+        .iter()
+        .map(|commit| commit.wal_transaction.clone())
+        .collect();
+    drop(runtime);
     let sequence = if let Some(durable) = &context.durable {
         durable
-            .commit_database_transactions(
-                context.database_id,
-                accepted
-                    .iter()
-                    .map(|commit| commit.wal_transaction.clone())
-                    .collect(),
-            )
+            .commit_database_transactions(context.database_id, wal_transactions)
             .await
     } else {
-        runtime
-            .committed_sequence
+        base_sequence
             .checked_add(1)
             .ok_or_else(|| EngineError::new("XX001", "commit sequence overflow"))
     };
+    let mut runtime = context.runtime.lock().await;
     let result = match sequence {
         Ok(sequence) => {
             if context.durable.is_some() {
                 context.metrics.record_wal_batch(transaction_count);
             }
-            match runtime.apply(sequence, &staged_mutations) {
+            let apply = if runtime.committed_sequence == base_sequence {
+                runtime.apply(sequence, &staged_mutations)
+            } else {
+                Err(EngineError::new(
+                    "XX001",
+                    "database runtime advanced during durable publication",
+                ))
+            };
+            match apply {
                 Ok(()) => Ok(sequence),
                 Err(error) => {
                     if let Some(durable) = &context.durable {
@@ -2531,8 +3373,20 @@ async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<Commi
         let _ = commit.response.send(result.clone());
     }
     if let Some(durable) = &context.durable {
+        let mut checkpoint_keys = HashMap::<Uuid, Vec<Key>>::new();
+        for mutation in &staged_mutations {
+            checkpoint_keys
+                .entry(mutation.table_id())
+                .or_default()
+                .push(mutation.key().clone());
+        }
+        for (table_id, keys) in checkpoint_keys {
+            durable
+                .evict_checkpoint_keys(context.database_id, table_id, &keys, &mut runtime)
+                .await;
+        }
         durable
-            .evict_checkpoint_rows_if_idle(context.database_id, &mut runtime)
+            .evict_loaded_checkpoint_rows_if_idle(context.database_id, &mut runtime)
             .await;
     }
 }
@@ -2959,7 +3813,8 @@ fn validate_trigger_definition(create: &CreateTrigger) -> EngineResult<()> {
         .iter()
         .any(|statement| matches!(statement, TriggerStatement::SetNew { .. }));
     if has_set_new
-        && (create.timing != TriggerTiming::Before
+        && (create.granularity != TriggerGranularity::Row
+            || create.timing != TriggerTiming::Before
             || create
                 .events
                 .iter()
@@ -2969,19 +3824,6 @@ fn validate_trigger_definition(create: &CreateTrigger) -> EngineResult<()> {
             "42601",
             "SET NEW is only valid in BEFORE INSERT or UPDATE triggers",
         ));
-    }
-    for statement in &create.body.statements {
-        let has_returning = match statement {
-            TriggerStatement::Insert(insert) => !insert.returning.is_empty(),
-            TriggerStatement::Update(update) => !update.returning.is_empty(),
-            TriggerStatement::Delete(delete) => !delete.returning.is_empty(),
-            TriggerStatement::SetNew { .. } => false,
-        };
-        if has_returning {
-            return Err(EngineError::feature_not_supported(
-                "RETURNING in a trigger body",
-            ));
-        }
     }
     Ok(())
 }
@@ -3020,7 +3862,9 @@ fn fire_row_triggers(
         .triggers
         .values()
         .filter(|trigger| {
-            trigger.definition.timing == timing && trigger_handles_event(trigger, event)
+            trigger.definition.granularity == TriggerGranularity::Row
+                && trigger.definition.timing == timing
+                && trigger_handles_event(trigger, event)
         })
         .collect::<Vec<_>>();
     triggers.sort_by_key(|trigger| (trigger.creation_sequence, trigger.name.as_str()));
@@ -3053,6 +3897,63 @@ fn fire_row_triggers(
             table,
             old_row,
             new_row,
+            parameters,
+            execution,
+            &trigger.definition.body.statements,
+        );
+        execution.depth -= 1;
+        result?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_statement_triggers(
+    catalog: &Catalog,
+    database_name: &str,
+    runtime: &DatabaseRuntime,
+    transaction: &mut Transaction,
+    table: &TableCatalog,
+    event: RowEvent<'_>,
+    timing: TriggerTiming,
+    parameters: &[Value],
+    execution: &mut TriggerExecution,
+) -> EngineResult<()> {
+    let mut triggers = table
+        .triggers
+        .values()
+        .filter(|trigger| {
+            trigger.definition.granularity == TriggerGranularity::Statement
+                && trigger.definition.timing == timing
+                && trigger_handles_event(trigger, event)
+        })
+        .collect::<Vec<_>>();
+    triggers.sort_by_key(|trigger| (trigger.creation_sequence, trigger.name.as_str()));
+    for trigger in triggers {
+        if let Some(condition) = &trigger.definition.when
+            && dml_context(parameters, None)
+                .evaluate(condition)?
+                .as_predicate()?
+                != Some(true)
+        {
+            continue;
+        }
+        if execution.depth >= 16 {
+            return Err(EngineError::new(
+                "54001",
+                "trigger recursion limit of 16 was exceeded",
+            ));
+        }
+        execution.depth += 1;
+        let mut new_row = None;
+        let result = execute_trigger_body(
+            catalog,
+            database_name,
+            runtime,
+            transaction,
+            table,
+            None,
+            &mut new_row,
             parameters,
             execution,
             &trigger.definition.body.statements,
@@ -3102,6 +4003,7 @@ fn execute_trigger_body(
                     transaction,
                     insert,
                     parameters,
+                    None,
                     Some(bindings),
                     execution,
                 )?;
@@ -3170,6 +4072,8 @@ fn build_table_definition(
                             .iter()
                             .map(|column| column.value.clone())
                             .collect(),
+                        on_delete: newerdb_sql::ReferentialAction::Restrict,
+                        on_update: newerdb_sql::ReferentialAction::Restrict,
                     });
                 }
                 _ => {}
@@ -3256,47 +4160,284 @@ fn is_immutable_constant(expression: &Expr) -> bool {
     }
 }
 
+fn rename_column_list(columns: &mut [String], old_name: &str, new_name: &str) {
+    for column in columns {
+        if column.eq_ignore_ascii_case(old_name) {
+            column.clone_from(&new_name.to_owned());
+        }
+    }
+}
+
+fn rename_expression_column(
+    expression: &mut Expr,
+    table_name: &str,
+    old_name: &str,
+    new_name: &str,
+) {
+    match &mut expression.kind {
+        ExprKind::Identifier(identifier) if identifier.value.eq_ignore_ascii_case(old_name) => {
+            identifier.value.clone_from(&new_name.to_owned());
+        }
+        ExprKind::QualifiedName(name) => {
+            let rename = match name.parts.as_slice() {
+                [column] => column.value.eq_ignore_ascii_case(old_name),
+                [qualifier, column] => {
+                    qualifier.value.eq_ignore_ascii_case(table_name)
+                        && column.value.eq_ignore_ascii_case(old_name)
+                }
+                _ => false,
+            };
+            if rename && let Some(column) = name.parts.last_mut() {
+                column.value.clone_from(&new_name.to_owned());
+            }
+        }
+        ExprKind::Unary { expression, .. }
+        | ExprKind::IsNull { expression, .. }
+        | ExprKind::IsTrue { expression, .. }
+        | ExprKind::Cast { expression, .. } => {
+            rename_expression_column(expression, table_name, old_name, new_name);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            rename_expression_column(left, table_name, old_name, new_name);
+            rename_expression_column(right, table_name, old_name, new_name);
+        }
+        ExprKind::Between {
+            expression,
+            low,
+            high,
+            ..
+        } => {
+            rename_expression_column(expression, table_name, old_name, new_name);
+            rename_expression_column(low, table_name, old_name, new_name);
+            rename_expression_column(high, table_name, old_name, new_name);
+        }
+        ExprKind::InList {
+            expression, list, ..
+        } => {
+            rename_expression_column(expression, table_name, old_name, new_name);
+            for item in list {
+                rename_expression_column(item, table_name, old_name, new_name);
+            }
+        }
+        ExprKind::InSubquery { expression, .. } => {
+            rename_expression_column(expression, table_name, old_name, new_name);
+        }
+        ExprKind::Case {
+            operand,
+            arms,
+            else_result,
+        } => {
+            if let Some(operand) = operand {
+                rename_expression_column(operand, table_name, old_name, new_name);
+            }
+            for arm in arms {
+                rename_expression_column(&mut arm.when, table_name, old_name, new_name);
+                rename_expression_column(&mut arm.then, table_name, old_name, new_name);
+            }
+            if let Some(else_result) = else_result {
+                rename_expression_column(else_result, table_name, old_name, new_name);
+            }
+        }
+        ExprKind::FunctionCall(function) => {
+            for argument in &mut function.args {
+                rename_expression_column(argument, table_name, old_name, new_name);
+            }
+            if let Some(filter) = &mut function.filter {
+                rename_expression_column(filter, table_name, old_name, new_name);
+            }
+            if let Some(window) = &mut function.over {
+                for partition in &mut window.partition_by {
+                    rename_expression_column(partition, table_name, old_name, new_name);
+                }
+                for order in &mut window.order_by {
+                    rename_expression_column(&mut order.expression, table_name, old_name, new_name);
+                }
+            }
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Identifier(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::Exists(_)
+        | ExprKind::Subquery(_)
+        | ExprKind::Default
+        | ExprKind::CurrentDate
+        | ExprKind::CurrentTime
+        | ExprKind::CurrentTimestamp
+        | ExprKind::Star => {}
+    }
+}
+
+fn validate_index_expression(table: &TableCatalog, expression: &Expr) -> EngineResult<()> {
+    fn validate(table: &TableCatalog, expression: &Expr) -> EngineResult<()> {
+        match &expression.kind {
+            ExprKind::Literal(_) => Ok(()),
+            ExprKind::Identifier(identifier) => column_index(table, &identifier.value).map(drop),
+            ExprKind::QualifiedName(name) => match name.parts.as_slice() {
+                [column] => column_index(table, &column.value).map(drop),
+                [qualifier, column] if qualifier.value.eq_ignore_ascii_case(&table.name) => {
+                    column_index(table, &column.value).map(drop)
+                }
+                _ => Err(EngineError::new(
+                    "42703",
+                    "index expression references an invalid table or column",
+                )),
+            },
+            ExprKind::Unary { expression, .. }
+            | ExprKind::IsNull { expression, .. }
+            | ExprKind::IsTrue { expression, .. }
+            | ExprKind::Cast { expression, .. } => validate(table, expression),
+            ExprKind::Binary { left, right, .. } => {
+                validate(table, left)?;
+                validate(table, right)
+            }
+            ExprKind::Between {
+                expression,
+                low,
+                high,
+                ..
+            } => {
+                validate(table, expression)?;
+                validate(table, low)?;
+                validate(table, high)
+            }
+            ExprKind::InList {
+                expression, list, ..
+            } => {
+                validate(table, expression)?;
+                for item in list {
+                    validate(table, item)?;
+                }
+                Ok(())
+            }
+            ExprKind::Case {
+                operand,
+                arms,
+                else_result,
+            } => {
+                if let Some(operand) = operand {
+                    validate(table, operand)?;
+                }
+                for arm in arms {
+                    validate(table, &arm.when)?;
+                    validate(table, &arm.then)?;
+                }
+                if let Some(else_result) = else_result {
+                    validate(table, else_result)?;
+                }
+                Ok(())
+            }
+            ExprKind::FunctionCall(function)
+                if function.over.is_none()
+                    && function.filter.is_none()
+                    && !function.distinct
+                    && !matches!(
+                        function
+                            .name
+                            .last()
+                            .map(|name| name.value.as_str())
+                            .unwrap_or_default(),
+                        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                    ) =>
+            {
+                for argument in &function.args {
+                    validate(table, argument)?;
+                }
+                Ok(())
+            }
+            ExprKind::Parameter(_)
+            | ExprKind::InSubquery { .. }
+            | ExprKind::Exists(_)
+            | ExprKind::Subquery(_)
+            | ExprKind::Default
+            | ExprKind::CurrentDate
+            | ExprKind::CurrentTime
+            | ExprKind::CurrentTimestamp
+            | ExprKind::Star
+            | ExprKind::FunctionCall(_) => Err(EngineError::feature_not_supported(
+                "index expressions must be immutable row expressions",
+            )),
+        }
+    }
+
+    validate(table, expression)?;
+    let null_row = vec![Value::Null; table.columns.len()];
+    let context = row_context(table, &null_row, &[]);
+    context.evaluate(expression).map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_foreign_keys(
     catalog: &Catalog,
     database_name: &str,
     schema_name: &str,
     table_name: &str,
     columns: &[ColumnDefinition],
+    primary_key: &[String],
+    unique_constraints: &[Vec<String>],
     pending_foreign_keys: Vec<PendingForeignKey>,
 ) -> EngineResult<Vec<ForeignKeyDefinition>> {
     let mut foreign_keys = Vec::with_capacity(pending_foreign_keys.len());
     for (index, pending) in pending_foreign_keys.into_iter().enumerate() {
-        if schema_and_object(&pending.references)?
-            == (schema_name.to_owned(), table_name.to_owned())
-        {
-            return Err(EngineError::feature_not_supported(
-                "self-referential foreign keys",
-            ));
-        }
-        let referenced = resolve_table(catalog, database_name, &pending.references)?;
+        let self_reference = schema_and_object(&pending.references)?
+            == (schema_name.to_owned(), table_name.to_owned());
+        let referenced = if self_reference {
+            None
+        } else {
+            Some(resolve_table(catalog, database_name, &pending.references)?)
+        };
         let referenced_columns = if pending.referenced_columns.is_empty() {
-            referenced.primary_key.clone()
+            referenced.map_or_else(|| primary_key.to_vec(), |table| table.primary_key.clone())
         } else {
             pending.referenced_columns
         };
-        validate_foreign_key_definition(
-            columns,
-            &pending.columns,
-            referenced,
-            &referenced_columns,
-        )?;
+        if let Some(referenced) = referenced {
+            validate_foreign_key_definition(
+                columns,
+                &pending.columns,
+                referenced,
+                &referenced_columns,
+            )?;
+        } else {
+            let temporary = TableCatalog {
+                id: Uuid::nil(),
+                name: table_name.to_owned(),
+                schema_version: 1,
+                columns: columns.to_vec(),
+                primary_key: primary_key.to_vec(),
+                unique_constraints: unique_constraints.to_vec(),
+                checks: Vec::new(),
+                foreign_keys: Vec::new(),
+                indexes: BTreeMap::default(),
+                triggers: BTreeMap::default(),
+                statistics: TableStatistics::default(),
+            };
+            validate_foreign_key_definition(
+                columns,
+                &pending.columns,
+                &temporary,
+                &referenced_columns,
+            )?;
+        }
         foreign_keys.push(ForeignKeyDefinition {
             name: pending
                 .name
                 .unwrap_or_else(|| format!("FK_{table_name}_{}", index + 1)),
             columns: pending.columns,
-            referenced_table: referenced.id,
+            referenced_table: referenced.map_or(Uuid::nil(), |table| table.id),
             referenced_columns,
-            on_delete: ForeignKeyAction::Restrict,
-            on_update: ForeignKeyAction::Restrict,
+            on_delete: foreign_key_action(pending.on_delete),
+            on_update: foreign_key_action(pending.on_update),
         });
     }
     Ok(foreign_keys)
+}
+
+const fn foreign_key_action(action: newerdb_sql::ReferentialAction) -> ForeignKeyAction {
+    match action {
+        newerdb_sql::ReferentialAction::Restrict => ForeignKeyAction::Restrict,
+        newerdb_sql::ReferentialAction::Cascade => ForeignKeyAction::Cascade,
+        newerdb_sql::ReferentialAction::SetNull => ForeignKeyAction::SetNull,
+    }
 }
 
 fn validate_foreign_key_definition(
@@ -3566,16 +4707,19 @@ fn apply_matched_merge(
                 parameters,
                 trigger_execution,
             )?;
-            validate_referenced_row_change(
+            transaction.delete(table.id, old_key.clone())?;
+            apply_referenced_row_change(
                 catalog,
                 database_name,
                 runtime,
                 transaction,
                 table,
+                old_key,
                 old_row,
                 None,
+                parameters,
+                trigger_execution,
             )?;
-            transaction.delete(table.id, old_key.clone())?;
             fire_row_triggers(
                 catalog,
                 database_name,
@@ -3637,6 +4781,8 @@ fn apply_matched_merge(
                 old_key,
                 old_row,
                 row,
+                parameters,
+                trigger_execution,
             )?;
             let mut after_row = Some(row);
             fire_row_triggers(
@@ -3669,18 +4815,11 @@ fn validate_merged_row(
     old_key: &Key,
     old_row: &Row,
     row: Row,
+    parameters: &[Value],
+    trigger_execution: &mut TriggerExecution,
 ) -> EngineResult<Row> {
     validate_row(table, &row)?;
     validate_foreign_keys(catalog, database_name, runtime, transaction, table, &row)?;
-    validate_referenced_row_change(
-        catalog,
-        database_name,
-        runtime,
-        transaction,
-        table,
-        old_row,
-        Some(&row),
-    )?;
     let new_key = if table.primary_key.is_empty() {
         old_key.clone()
     } else {
@@ -3693,8 +4832,20 @@ fn validate_merged_row(
         }
         transaction.delete(table.id, old_key.clone())?;
     }
-    transaction.put(table.id, new_key, row.clone())?;
-    Ok(row)
+    transaction.put(table.id, new_key.clone(), row.clone())?;
+    apply_referenced_row_change(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        table,
+        old_key,
+        old_row,
+        Some(&row),
+        parameters,
+        trigger_execution,
+    )?;
+    Ok(runtime.get(transaction, table.id, &new_key).unwrap_or(row))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3787,6 +4938,62 @@ fn checked_affected(affected: u64) -> EngineResult<u64> {
         .ok_or_else(|| EngineError::new("22003", "affected row count overflow"))
 }
 
+fn insert_target_columns(
+    table: &TableCatalog,
+    insert: &newerdb_sql::InsertStatement,
+) -> EngineResult<Vec<usize>> {
+    if matches!(insert.source, InsertSource::DefaultValues) {
+        Ok(Vec::new())
+    } else if insert.columns.is_empty() {
+        Ok((0..table.columns.len()).collect())
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(|name| column_index(table, &name.value))
+            .collect()
+    }
+}
+
+fn prepare_literal_insert_rows(
+    table: &TableCatalog,
+    insert: &newerdb_sql::InsertStatement,
+    parameters: &[Value],
+) -> EngineResult<Option<Vec<Row>>> {
+    let inputs = match &insert.source {
+        InsertSource::Values(rows) => rows.iter().map(Some).collect::<Vec<_>>(),
+        InsertSource::DefaultValues => vec![None],
+        InsertSource::Query(_) => return Ok(None),
+    };
+    let target_columns = insert_target_columns(table, insert)?;
+    inputs
+        .into_iter()
+        .map(|expressions| {
+            if expressions.map_or(0, Vec::len) != target_columns.len() {
+                return Err(EngineError::new(
+                    "42601",
+                    "INSERT column count does not match value count",
+                ));
+            }
+            let mut row: Row = table
+                .columns
+                .iter()
+                .map(|column| column.default.clone().unwrap_or(Value::Null))
+                .collect();
+            let context = dml_context(parameters, None);
+            for (expression, index) in expressions.into_iter().flatten().zip(&target_columns) {
+                row[*index] = if matches!(expression.kind, ExprKind::Default) {
+                    table.columns[*index].default.clone().unwrap_or(Value::Null)
+                } else {
+                    coerce_value(context.evaluate(expression)?, &table.columns[*index])?
+                };
+            }
+            Ok(row)
+        })
+        .collect::<EngineResult<Vec<_>>>()
+        .map(Some)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn insert_rows(
     catalog: &Catalog,
@@ -3795,78 +5002,98 @@ fn insert_rows(
     transaction: &mut Transaction,
     insert: &newerdb_sql::InsertStatement,
     parameters: &[Value],
+    prepared_rows: Option<Vec<Row>>,
     bindings: Option<TriggerBindings<'_>>,
     trigger_execution: &mut TriggerExecution,
 ) -> EngineResult<StatementResult> {
     let table = resolve_table(catalog, database_name, &insert.table)?.clone();
-    let source_rows = match &insert.source {
-        InsertSource::Values(rows) => rows
-            .iter()
-            .map(|row| InsertInput::Expressions(Some(row)))
-            .collect(),
-        InsertSource::DefaultValues => vec![InsertInput::Expressions(None)],
-        InsertSource::Query(query) => crate::query::execute_rows(
-            catalog,
-            database_name,
-            runtime,
-            transaction,
-            query,
-            parameters,
-        )?
-        .into_iter()
-        .map(InsertInput::Materialized)
-        .collect(),
-    };
-    let target_columns: Vec<usize> = if matches!(insert.source, InsertSource::DefaultValues) {
-        Vec::new()
-    } else if insert.columns.is_empty() {
-        (0..table.columns.len()).collect()
+    fire_statement_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        &table,
+        RowEvent::Insert,
+        TriggerTiming::Before,
+        parameters,
+        trigger_execution,
+    )?;
+    let source_rows = if let Some(rows) = prepared_rows {
+        rows.into_iter().map(InsertInput::Prepared).collect()
     } else {
-        insert
-            .columns
-            .iter()
-            .map(|name| column_index(&table, &name.value))
-            .collect::<EngineResult<_>>()?
+        match &insert.source {
+            InsertSource::Values(rows) => rows
+                .iter()
+                .map(|row| InsertInput::Expressions(Some(row)))
+                .collect(),
+            InsertSource::DefaultValues => vec![InsertInput::Expressions(None)],
+            InsertSource::Query(query) => crate::query::execute_rows(
+                catalog,
+                database_name,
+                runtime,
+                transaction,
+                query,
+                parameters,
+            )?
+            .into_iter()
+            .map(InsertInput::Materialized)
+            .collect(),
+        }
     };
+    let target_columns = insert_target_columns(&table, insert)?;
     let mut affected = 0_u64;
     let mut returned_rows = Vec::new();
-    if !table.unique_constraints.is_empty() {
+    if !table.unique_constraints.is_empty()
+        || table
+            .indexes
+            .values()
+            .any(|index| index.unique && index.state == IndexState::Ready)
+    {
         transaction.record_read(ReadRange::full_table(table.id))?;
     }
     for input in source_rows {
-        let supplied_len = match &input {
-            InsertInput::Expressions(expressions) => expressions.map_or(0, <[Expr]>::len),
-            InsertInput::Materialized(row) => row.len(),
-        };
-        if supplied_len != target_columns.len() {
-            return Err(EngineError::new(
-                "42601",
-                "INSERT column count does not match value count",
-            ));
-        }
-        let mut row: Row = table
-            .columns
-            .iter()
-            .map(|column| column.default.clone().unwrap_or(Value::Null))
-            .collect();
-        match input {
-            InsertInput::Expressions(expressions) => {
-                let context = dml_context(parameters, bindings);
-                for (expression, index) in expressions.into_iter().flatten().zip(&target_columns) {
-                    if matches!(expression.kind, ExprKind::Default) {
-                        row[*index] = table.columns[*index].default.clone().unwrap_or(Value::Null);
-                    } else {
-                        row[*index] =
-                            coerce_value(context.evaluate(expression)?, &table.columns[*index])?;
+        let row = match input {
+            InsertInput::Prepared(row) => row,
+            input => {
+                let supplied_len = match &input {
+                    InsertInput::Expressions(expressions) => expressions.map_or(0, <[Expr]>::len),
+                    InsertInput::Materialized(row) => row.len(),
+                    InsertInput::Prepared(_) => unreachable!("prepared input was matched"),
+                };
+                if supplied_len != target_columns.len() {
+                    return Err(EngineError::new(
+                        "42601",
+                        "INSERT column count does not match value count",
+                    ));
+                }
+                let mut row: Row = table
+                    .columns
+                    .iter()
+                    .map(|column| column.default.clone().unwrap_or(Value::Null))
+                    .collect();
+                match input {
+                    InsertInput::Expressions(expressions) => {
+                        let context = dml_context(parameters, bindings);
+                        for (expression, index) in
+                            expressions.into_iter().flatten().zip(&target_columns)
+                        {
+                            row[*index] = if matches!(expression.kind, ExprKind::Default) {
+                                table.columns[*index].default.clone().unwrap_or(Value::Null)
+                            } else {
+                                coerce_value(context.evaluate(expression)?, &table.columns[*index])?
+                            };
+                        }
                     }
+                    InsertInput::Materialized(values) => {
+                        for (value, index) in values.into_iter().zip(&target_columns) {
+                            row[*index] = coerce_value(value, &table.columns[*index])?;
+                        }
+                    }
+                    InsertInput::Prepared(_) => unreachable!("prepared input was matched"),
                 }
+                row
             }
-            InsertInput::Materialized(values) => {
-                for (value, index) in values.into_iter().zip(&target_columns) {
-                    row[*index] = coerce_value(value, &table.columns[*index])?;
-                }
-            }
-        }
+        };
         let mut new_row = Some(row);
         fire_row_triggers(
             catalog,
@@ -3907,6 +5134,17 @@ fn insert_rows(
         returned_rows.push(row);
         affected += 1;
     }
+    fire_statement_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        &table,
+        RowEvent::Insert,
+        TriggerTiming::After,
+        parameters,
+        trigger_execution,
+    )?;
     returning_result(
         "INSERT",
         affected,
@@ -3928,34 +5166,97 @@ fn update_rows(
     bindings: Option<TriggerBindings<'_>>,
     trigger_execution: &mut TriggerExecution,
 ) -> EngineResult<StatementResult> {
-    if !update.from.is_empty() {
-        return Err(EngineError::feature_not_supported("UPDATE FROM execution"));
-    }
     let table = resolve_table(catalog, database_name, &update.table)?.clone();
     let qualifier = update
         .alias
         .as_ref()
         .map_or(table.name.as_str(), |alias| alias.value.as_str());
-    let rows = dml_candidate_rows(
-        runtime,
-        transaction,
-        &table,
-        qualifier,
-        update.where_clause.as_ref(),
-        parameters,
-    )?;
-    let mut affected = 0_u64;
-    let mut returned_rows = Vec::new();
     let updated_columns = update
         .assignments
         .iter()
         .filter_map(|assignment| assignment.column.last())
         .map(|column| column.value.to_uppercase())
         .collect::<HashSet<_>>();
+    fire_statement_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        &table,
+        RowEvent::Update(&updated_columns),
+        TriggerTiming::Before,
+        parameters,
+        trigger_execution,
+    )?;
+    let source = if update.from.is_empty() {
+        None
+    } else {
+        Some(crate::query::materialize_sources(
+            catalog,
+            database_name,
+            runtime,
+            transaction,
+            &update.from,
+            parameters,
+        )?)
+    };
+    let rows = dml_candidate_rows(
+        runtime,
+        transaction,
+        &table,
+        qualifier,
+        source
+            .is_none()
+            .then_some(update.where_clause.as_ref())
+            .flatten(),
+        parameters,
+    )?;
+    let mut affected = 0_u64;
+    let mut returned_rows = Vec::new();
     for (old_key, mut row) in rows {
         let old_row = row.clone();
-        let context = row_context_with_bindings(&table, &row, parameters, bindings);
-        if !matches_predicate(update.where_clause.as_ref(), &context)? {
+        let matching_source = if let Some(source) = &source {
+            let mut matching = source.rows.iter().filter_map(|source_row| {
+                let context = dml_source_context(
+                    &table, qualifier, &row, source, source_row, parameters, bindings,
+                );
+                match matches_predicate(update.where_clause.as_ref(), &context) {
+                    Ok(true) => Some(Ok(source_row)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            });
+            let first = matching.next().transpose()?;
+            if matching.next().transpose()?.is_some() {
+                return Err(EngineError::new(
+                    "21000",
+                    "UPDATE FROM matched the same target row more than once",
+                ));
+            }
+            let Some(first) = first else {
+                continue;
+            };
+            Some(first)
+        } else {
+            None
+        };
+        let context = matching_source.map_or_else(
+            || dml_target_context(&table, qualifier, &row, parameters, bindings),
+            |source_row| {
+                dml_source_context(
+                    &table,
+                    qualifier,
+                    &row,
+                    source
+                        .as_ref()
+                        .expect("source row requires source metadata"),
+                    source_row,
+                    parameters,
+                    bindings,
+                )
+            },
+        );
+        if source.is_none() && !matches_predicate(update.where_clause.as_ref(), &context)? {
             continue;
         }
         let assignments = update
@@ -3992,15 +5293,6 @@ fn update_rows(
         let row = new_row.ok_or_else(|| EngineError::new("XX000", "UPDATE row disappeared"))?;
         validate_row(&table, &row)?;
         validate_foreign_keys(catalog, database_name, runtime, transaction, &table, &row)?;
-        validate_referenced_row_change(
-            catalog,
-            database_name,
-            runtime,
-            transaction,
-            &table,
-            &old_row,
-            Some(&row),
-        )?;
         let new_key = if table.primary_key.is_empty() {
             old_key.clone()
         } else {
@@ -4011,9 +5303,22 @@ fn update_rows(
             if runtime.get(transaction, table.id, &new_key).is_some() {
                 return Err(EngineError::new("23505", "duplicate primary key"));
             }
-            transaction.delete(table.id, old_key)?;
+            transaction.delete(table.id, old_key.clone())?;
         }
-        transaction.put(table.id, new_key, row.clone())?;
+        transaction.put(table.id, new_key.clone(), row.clone())?;
+        apply_referenced_row_change(
+            catalog,
+            database_name,
+            runtime,
+            transaction,
+            &table,
+            &old_key,
+            &old_row,
+            Some(&row),
+            parameters,
+            trigger_execution,
+        )?;
+        let row = runtime.get(transaction, table.id, &new_key).unwrap_or(row);
         let mut after_row = Some(row.clone());
         fire_row_triggers(
             catalog,
@@ -4031,6 +5336,17 @@ fn update_rows(
         returned_rows.push(row);
         affected += 1;
     }
+    fire_statement_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        &table,
+        RowEvent::Update(&updated_columns),
+        TriggerTiming::After,
+        parameters,
+        trigger_execution,
+    )?;
     returning_result(
         "UPDATE",
         affected,
@@ -4042,6 +5358,7 @@ fn update_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn delete_rows(
     catalog: &Catalog,
     database_name: &str,
@@ -4052,27 +5369,65 @@ fn delete_rows(
     bindings: Option<TriggerBindings<'_>>,
     trigger_execution: &mut TriggerExecution,
 ) -> EngineResult<StatementResult> {
-    if !delete.using.is_empty() {
-        return Err(EngineError::feature_not_supported("DELETE USING execution"));
-    }
     let table = resolve_table(catalog, database_name, &delete.table)?.clone();
     let qualifier = delete
         .alias
         .as_ref()
         .map_or(table.name.as_str(), |alias| alias.value.as_str());
+    fire_statement_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        &table,
+        RowEvent::Delete,
+        TriggerTiming::Before,
+        parameters,
+        trigger_execution,
+    )?;
+    let source = if delete.using.is_empty() {
+        None
+    } else {
+        Some(crate::query::materialize_sources(
+            catalog,
+            database_name,
+            runtime,
+            transaction,
+            &delete.using,
+            parameters,
+        )?)
+    };
     let rows = dml_candidate_rows(
         runtime,
         transaction,
         &table,
         qualifier,
-        delete.where_clause.as_ref(),
+        source
+            .is_none()
+            .then_some(delete.where_clause.as_ref())
+            .flatten(),
         parameters,
     )?;
     let mut affected = 0_u64;
     let mut returned_rows = Vec::new();
     for (key, row) in rows {
-        let context = row_context_with_bindings(&table, &row, parameters, bindings);
-        if matches_predicate(delete.where_clause.as_ref(), &context)? {
+        let matches = if let Some(source) = &source {
+            let mut matched = false;
+            for source_row in &source.rows {
+                let context = dml_source_context(
+                    &table, qualifier, &row, source, source_row, parameters, bindings,
+                );
+                if matches_predicate(delete.where_clause.as_ref(), &context)? {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        } else {
+            let context = dml_target_context(&table, qualifier, &row, parameters, bindings);
+            matches_predicate(delete.where_clause.as_ref(), &context)?
+        };
+        if matches {
             let mut new_row = None;
             fire_row_triggers(
                 catalog,
@@ -4087,16 +5442,19 @@ fn delete_rows(
                 parameters,
                 trigger_execution,
             )?;
-            validate_referenced_row_change(
+            transaction.delete(table.id, key.clone())?;
+            apply_referenced_row_change(
                 catalog,
                 database_name,
                 runtime,
                 transaction,
                 &table,
+                &key,
                 &row,
                 None,
+                parameters,
+                trigger_execution,
             )?;
-            transaction.delete(table.id, key)?;
             fire_row_triggers(
                 catalog,
                 database_name,
@@ -4114,6 +5472,17 @@ fn delete_rows(
             affected += 1;
         }
     }
+    fire_statement_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        &table,
+        RowEvent::Delete,
+        TriggerTiming::After,
+        parameters,
+        trigger_execution,
+    )?;
     returning_result(
         "DELETE",
         affected,
@@ -4122,6 +5491,43 @@ fn delete_rows(
         returned_rows,
         parameters,
     )
+}
+
+fn dml_target_context<'a>(
+    table: &TableCatalog,
+    qualifier: &str,
+    row: &'a Row,
+    parameters: &'a [Value],
+    bindings: Option<TriggerBindings<'a>>,
+) -> EvalContext<'a> {
+    let mut context = EvalContext::with_parameters(parameters);
+    for (column, value) in table.columns.iter().zip(row) {
+        context.bind_qualified(qualifier, &column.name, value);
+        if !qualifier.eq_ignore_ascii_case(&table.name) {
+            context.bind_qualified_only(&table.name, &column.name, value);
+        }
+    }
+    bind_trigger_rows(&mut context, bindings);
+    context
+}
+
+fn dml_source_context<'a>(
+    table: &TableCatalog,
+    qualifier: &str,
+    row: &'a Row,
+    source: &crate::query::MaterializedSource,
+    source_row: &'a Row,
+    parameters: &'a [Value],
+    bindings: Option<TriggerBindings<'a>>,
+) -> EvalContext<'a> {
+    let mut context = dml_target_context(table, qualifier, row, parameters, bindings);
+    for (column, value) in source.columns.iter().zip(source_row) {
+        context.bind(&column.name, value);
+        for source_qualifier in &column.qualifiers {
+            context.bind_qualified_only(source_qualifier, &column.name, value);
+        }
+    }
+    context
 }
 
 fn dml_candidate_rows(
@@ -4373,6 +5779,8 @@ fn collect_table_constraint(
             columns,
             references,
             referenced_columns,
+            on_delete,
+            on_update,
         } => foreign_keys.push(PendingForeignKey {
             name: name.map(str::to_owned),
             columns: columns.iter().map(|column| column.value.clone()).collect(),
@@ -4381,7 +5789,134 @@ fn collect_table_constraint(
                 .iter()
                 .map(|column| column.value.clone())
                 .collect(),
+            on_delete: *on_delete,
+            on_update: *on_update,
         }),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn prepare_alter_constraint(
+    catalog: &Catalog,
+    database_name: &str,
+    schema_name: &str,
+    table_name: &str,
+    table: &TableCatalog,
+    constraint: &TableConstraint,
+    runtime: &DatabaseRuntime,
+) -> EngineResult<PreparedAlterConstraint> {
+    let (name, constraint) = match constraint {
+        TableConstraint::Named { name, constraint } => {
+            (Some(name.value.clone()), constraint.as_ref())
+        }
+        constraint => (None, constraint),
+    };
+    let transaction = runtime.begin(IsolationLevel::Serializable);
+    let rows = runtime
+        .scan(&transaction, table.id)
+        .into_iter()
+        .map(|(_, row)| normalize_row(table, row))
+        .collect::<EngineResult<Vec<_>>>()?;
+    match constraint {
+        TableConstraint::Unique { columns } => {
+            let columns = columns
+                .iter()
+                .map(|column| column.value.clone())
+                .collect::<Vec<_>>();
+            let positions = columns
+                .iter()
+                .map(|column| column_index(table, column))
+                .collect::<EngineResult<Vec<_>>>()?;
+            let mut seen = HashSet::new();
+            for row in &rows {
+                if positions.iter().any(|position| row[*position].is_null()) {
+                    continue;
+                }
+                let key = serde_json::to_vec(
+                    &positions
+                        .iter()
+                        .map(|position| &row[*position])
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|error| {
+                    EngineError::new("XX001", format!("encode unique key: {error}"))
+                })?;
+                if !seen.insert(key) {
+                    return Err(EngineError::new(
+                        "23505",
+                        "existing rows violate the UNIQUE constraint",
+                    ));
+                }
+            }
+            Ok(PreparedAlterConstraint::Unique(columns))
+        }
+        TableConstraint::Check(expression) => {
+            for row in &rows {
+                if row_context(table, row, &[])
+                    .evaluate(expression)?
+                    .as_predicate()?
+                    == Some(false)
+                {
+                    return Err(EngineError::new(
+                        "23514",
+                        "existing rows violate the CHECK constraint",
+                    ));
+                }
+            }
+            Ok(PreparedAlterConstraint::Check(expression.clone()))
+        }
+        TableConstraint::ForeignKey {
+            columns,
+            references,
+            referenced_columns,
+            on_delete,
+            on_update,
+        } => {
+            let pending = PendingForeignKey {
+                name,
+                columns: columns.iter().map(|column| column.value.clone()).collect(),
+                references: references.clone(),
+                referenced_columns: referenced_columns
+                    .iter()
+                    .map(|column| column.value.clone())
+                    .collect(),
+                on_delete: *on_delete,
+                on_update: *on_update,
+            };
+            let mut foreign_key = resolve_foreign_keys(
+                catalog,
+                database_name,
+                schema_name,
+                table_name,
+                &table.columns,
+                &table.primary_key,
+                &table.unique_constraints,
+                vec![pending],
+            )?
+            .pop()
+            .expect("one foreign key was prepared");
+            if foreign_key.referenced_table.is_nil() {
+                foreign_key.referenced_table = table.id;
+            }
+            let mut candidate = table.clone();
+            candidate.foreign_keys.push(foreign_key.clone());
+            let mut validation = runtime.begin(IsolationLevel::Serializable);
+            for row in &rows {
+                validate_foreign_keys(
+                    catalog,
+                    database_name,
+                    runtime,
+                    &mut validation,
+                    &candidate,
+                    row,
+                )?;
+            }
+            Ok(PreparedAlterConstraint::ForeignKey(foreign_key))
+        }
+        TableConstraint::PrimaryKey { .. } => Err(EngineError::feature_not_supported(
+            "adding a primary key requires a physical row-key rewrite",
+        )),
+        TableConstraint::Named { .. } => unreachable!("named constraints were unwrapped"),
     }
 }
 
@@ -4463,15 +5998,11 @@ fn validate_unique_constraints(
     Ok(())
 }
 
-fn validate_existing_unique(
+fn validate_existing_unique_index(
     table: &TableCatalog,
-    columns: &[String],
+    index: &IndexCatalog,
     runtime: &DatabaseRuntime,
 ) -> EngineResult<()> {
-    let indexes = columns
-        .iter()
-        .map(|column| column_index(table, column))
-        .collect::<EngineResult<Vec<_>>>()?;
     let transaction = runtime.begin(IsolationLevel::Serializable);
     let rows = runtime
         .scan(&transaction, table.id)
@@ -4479,14 +6010,18 @@ fn validate_existing_unique(
         .map(|(_, row)| normalize_row(table, row))
         .collect::<EngineResult<Vec<_>>>()?;
     for (left_index, left) in rows.iter().enumerate() {
-        if indexes.iter().any(|index| left[*index].is_null()) {
+        let Some(left_key) = encode_index_key(table, index, left)? else {
+            continue;
+        };
+        if serde_json::from_slice::<Vec<Value>>(&left_key)
+            .map_err(|error| EngineError::new("XX001", format!("decode index key: {error}")))?
+            .iter()
+            .any(Value::is_null)
+        {
             continue;
         }
         for right in rows.iter().skip(left_index + 1) {
-            if indexes
-                .iter()
-                .all(|index| left[*index].sql_eq(&right[*index]) == Some(true))
-            {
+            if encode_index_key(table, index, right)?.as_ref() == Some(&left_key) {
                 return Err(EngineError::new(
                     "23505",
                     "cannot create unique index because duplicate values exist",
@@ -4522,16 +6057,23 @@ fn validate_foreign_keys(
             .map(|column| column_index(referenced, column))
             .collect::<EngineResult<Vec<_>>>()?;
         transaction.record_read(ReadRange::full_table(referenced.id))?;
-        let exists = runtime
-            .scan(transaction, referenced.id)
-            .into_iter()
-            .any(|(_, candidate)| {
-                local_indexes.iter().zip(&referenced_indexes).all(
-                    |(local_index, referenced_index)| {
-                        row[*local_index].sql_eq(&candidate[*referenced_index]) == Some(true)
-                    },
-                )
-            });
+        let references_same_row = referenced.id == table.id
+            && local_indexes.iter().zip(&referenced_indexes).all(
+                |(local_index, referenced_index)| {
+                    row[*local_index].sql_eq(&row[*referenced_index]) == Some(true)
+                },
+            );
+        let exists = references_same_row
+            || runtime
+                .scan(transaction, referenced.id)
+                .into_iter()
+                .any(|(_, candidate)| {
+                    local_indexes.iter().zip(&referenced_indexes).all(
+                        |(local_index, referenced_index)| {
+                            row[*local_index].sql_eq(&candidate[*referenced_index]) == Some(true)
+                        },
+                    )
+                });
         if !exists {
             return Err(EngineError::new(
                 "23503",
@@ -4542,66 +6084,313 @@ fn validate_foreign_keys(
     Ok(())
 }
 
-fn validate_referenced_row_change(
+#[allow(clippy::too_many_arguments)]
+fn apply_referenced_row_change(
     catalog: &Catalog,
     database_name: &str,
     runtime: &DatabaseRuntime,
     transaction: &mut Transaction,
     referenced_table: &TableCatalog,
+    referenced_key: &Key,
     old_row: &Row,
     new_row: Option<&Row>,
+    parameters: &[Value],
+    trigger_execution: &mut TriggerExecution,
 ) -> EngineResult<()> {
+    let mut visited = HashSet::new();
+    apply_referenced_row_change_inner(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        referenced_table,
+        referenced_key,
+        old_row,
+        new_row,
+        parameters,
+        trigger_execution,
+        &mut visited,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_referenced_row_change_inner(
+    catalog: &Catalog,
+    database_name: &str,
+    runtime: &DatabaseRuntime,
+    transaction: &mut Transaction,
+    referenced_table: &TableCatalog,
+    referenced_key: &Key,
+    old_row: &Row,
+    new_row: Option<&Row>,
+    parameters: &[Value],
+    trigger_execution: &mut TriggerExecution,
+    visited: &mut HashSet<(Uuid, Vec<u8>, bool)>,
+    depth: usize,
+) -> EngineResult<()> {
+    if depth >= 64 {
+        return Err(EngineError::new(
+            "54001",
+            "foreign-key cascade depth exceeds 64",
+        ));
+    }
+    if !visited.insert((
+        referenced_table.id,
+        referenced_key.0.clone(),
+        new_row.is_none(),
+    )) {
+        return Ok(());
+    }
     let database = catalog.database(database_name)?;
-    for child in database
+    let inbound = database
         .schemas
         .values()
         .flat_map(|schema| schema.tables.values())
-    {
-        for foreign_key in child
-            .foreign_keys
+        .flat_map(|child| {
+            child
+                .foreign_keys
+                .iter()
+                .filter(|foreign_key| foreign_key.referenced_table == referenced_table.id)
+                .map(|foreign_key| (child.clone(), foreign_key.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (child, foreign_key) in inbound {
+        let referenced_indexes = foreign_key
+            .referenced_columns
             .iter()
-            .filter(|foreign_key| foreign_key.referenced_table == referenced_table.id)
+            .map(|column| column_index(referenced_table, column))
+            .collect::<EngineResult<Vec<_>>>()?;
+        if new_row.is_some_and(|new_row| {
+            referenced_indexes.iter().all(|index| {
+                old_row[*index].sql_eq(&new_row[*index]) == Some(true)
+                    || (old_row[*index].is_null() && new_row[*index].is_null())
+            })
+        }) {
+            continue;
+        }
+        let child_indexes = foreign_key
+            .columns
+            .iter()
+            .map(|column| column_index(&child, column))
+            .collect::<EngineResult<Vec<_>>>()?;
+        let action = new_row.map_or(foreign_key.on_delete, |_| foreign_key.on_update);
+        if action == ForeignKeyAction::Restrict
+            && new_row.is_none()
+            && child.id == referenced_table.id
+            && child_indexes.iter().zip(&referenced_indexes).all(
+                |(child_index, referenced_index)| {
+                    old_row[*child_index].sql_eq(&old_row[*referenced_index]) == Some(true)
+                },
+            )
         {
-            let referenced_indexes = foreign_key
-                .referenced_columns
-                .iter()
-                .map(|column| column_index(referenced_table, column))
-                .collect::<EngineResult<Vec<_>>>()?;
-            if new_row.is_some_and(|new_row| {
-                referenced_indexes.iter().all(|index| {
-                    old_row[*index].sql_eq(&new_row[*index]) == Some(true)
-                        || (old_row[*index].is_null() && new_row[*index].is_null())
+            return Err(EngineError::new(
+                "23503",
+                format!("row is referenced by foreign key {}", foreign_key.name),
+            ));
+        }
+        transaction.record_read(ReadRange::full_table(child.id))?;
+        let matches = runtime
+            .scan(transaction, child.id)
+            .into_iter()
+            .map(|(key, row)| normalize_row(&child, row).map(|row| (key, row)))
+            .filter(|result| {
+                result.as_ref().is_ok_and(|(_, child_row)| {
+                    child_indexes.iter().zip(&referenced_indexes).all(
+                        |(child_index, referenced_index)| {
+                            child_row[*child_index].sql_eq(&old_row[*referenced_index])
+                                == Some(true)
+                        },
+                    )
                 })
-            }) {
-                continue;
-            }
-            let child_indexes = foreign_key
-                .columns
-                .iter()
-                .map(|column| column_index(child, column))
-                .collect::<EngineResult<Vec<_>>>()?;
-            transaction.record_read(ReadRange::full_table(child.id))?;
-            let referenced =
-                runtime
-                    .scan(transaction, child.id)
-                    .into_iter()
-                    .any(|(_, child_row)| {
-                        child_indexes.iter().zip(&referenced_indexes).all(
-                            |(child_index, referenced_index)| {
-                                child_row[*child_index].sql_eq(&old_row[*referenced_index])
-                                    == Some(true)
-                            },
-                        )
-                    });
-            if referenced {
-                return Err(EngineError::new(
-                    "23503",
-                    format!("row is referenced by foreign key {}", foreign_key.name),
-                ));
+            })
+            .collect::<EngineResult<Vec<_>>>()?;
+        if action == ForeignKeyAction::Restrict && !matches.is_empty() {
+            return Err(EngineError::new(
+                "23503",
+                format!("row is referenced by foreign key {}", foreign_key.name),
+            ));
+        }
+        for (child_key, child_old_row) in matches {
+            match (action, new_row) {
+                (ForeignKeyAction::Restrict, _) => {}
+                (ForeignKeyAction::Cascade, None) => {
+                    let mut trigger_row = None;
+                    fire_row_triggers(
+                        catalog,
+                        database_name,
+                        runtime,
+                        transaction,
+                        &child,
+                        RowEvent::Delete,
+                        TriggerTiming::Before,
+                        Some(&child_old_row),
+                        &mut trigger_row,
+                        parameters,
+                        trigger_execution,
+                    )?;
+                    transaction.delete(child.id, child_key.clone())?;
+                    apply_referenced_row_change_inner(
+                        catalog,
+                        database_name,
+                        runtime,
+                        transaction,
+                        &child,
+                        &child_key,
+                        &child_old_row,
+                        None,
+                        parameters,
+                        trigger_execution,
+                        visited,
+                        depth + 1,
+                    )?;
+                    fire_row_triggers(
+                        catalog,
+                        database_name,
+                        runtime,
+                        transaction,
+                        &child,
+                        RowEvent::Delete,
+                        TriggerTiming::After,
+                        Some(&child_old_row),
+                        &mut trigger_row,
+                        parameters,
+                        trigger_execution,
+                    )?;
+                }
+                (ForeignKeyAction::Cascade | ForeignKeyAction::SetNull, Some(parent_new)) => {
+                    let mut child_new_row = child_old_row.clone();
+                    for (child_index, referenced_index) in
+                        child_indexes.iter().zip(&referenced_indexes)
+                    {
+                        child_new_row[*child_index] = if action == ForeignKeyAction::SetNull {
+                            Value::Null
+                        } else {
+                            parent_new[*referenced_index].clone()
+                        };
+                    }
+                    update_cascaded_row(
+                        catalog,
+                        database_name,
+                        runtime,
+                        transaction,
+                        &child,
+                        &child_key,
+                        &child_old_row,
+                        child_new_row,
+                        &foreign_key.columns,
+                        parameters,
+                        trigger_execution,
+                        visited,
+                        depth + 1,
+                    )?;
+                }
+                (ForeignKeyAction::SetNull, None) => {
+                    let mut child_new_row = child_old_row.clone();
+                    for child_index in &child_indexes {
+                        child_new_row[*child_index] = Value::Null;
+                    }
+                    update_cascaded_row(
+                        catalog,
+                        database_name,
+                        runtime,
+                        transaction,
+                        &child,
+                        &child_key,
+                        &child_old_row,
+                        child_new_row,
+                        &foreign_key.columns,
+                        parameters,
+                        trigger_execution,
+                        visited,
+                        depth + 1,
+                    )?;
+                }
             }
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_cascaded_row(
+    catalog: &Catalog,
+    database_name: &str,
+    runtime: &DatabaseRuntime,
+    transaction: &mut Transaction,
+    table: &TableCatalog,
+    old_key: &Key,
+    old_row: &Row,
+    row: Row,
+    updated_column_names: &[String],
+    parameters: &[Value],
+    trigger_execution: &mut TriggerExecution,
+    visited: &mut HashSet<(Uuid, Vec<u8>, bool)>,
+    depth: usize,
+) -> EngineResult<()> {
+    let updated_columns = updated_column_names
+        .iter()
+        .map(|column| column.to_uppercase())
+        .collect::<HashSet<_>>();
+    let mut new_row = Some(row);
+    fire_row_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        table,
+        RowEvent::Update(&updated_columns),
+        TriggerTiming::Before,
+        Some(old_row),
+        &mut new_row,
+        parameters,
+        trigger_execution,
+    )?;
+    let row = new_row.ok_or_else(|| EngineError::new("XX000", "UPDATE row disappeared"))?;
+    validate_row(table, &row)?;
+    validate_foreign_keys(catalog, database_name, runtime, transaction, table, &row)?;
+    validate_unique_constraints(runtime, transaction, table, &row, Some(old_key))?;
+    let new_key = if table.primary_key.is_empty() {
+        old_key.clone()
+    } else {
+        row_key(table, &row)?
+    };
+    if new_key != *old_key {
+        if runtime.get(transaction, table.id, &new_key).is_some() {
+            return Err(EngineError::new("23505", "duplicate primary key"));
+        }
+        transaction.delete(table.id, old_key.clone())?;
+    }
+    transaction.put(table.id, new_key.clone(), row.clone())?;
+    apply_referenced_row_change_inner(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        table,
+        old_key,
+        old_row,
+        Some(&row),
+        parameters,
+        trigger_execution,
+        visited,
+        depth,
+    )?;
+    let row = runtime.get(transaction, table.id, &new_key).unwrap_or(row);
+    let mut after_row = Some(row);
+    fire_row_triggers(
+        catalog,
+        database_name,
+        runtime,
+        transaction,
+        table,
+        RowEvent::Update(&updated_columns),
+        TriggerTiming::After,
+        Some(old_row),
+        &mut after_row,
+        parameters,
+        trigger_execution,
+    )
 }
 
 fn table_by_id(database: &crate::DatabaseCatalog, table_id: Uuid) -> EngineResult<&TableCatalog> {
@@ -4688,16 +6477,19 @@ fn build_index_mutations(
         }
         let row_key = mutation.key().0.clone();
         if let Some(old_row) = runtime.get_latest(table.id, mutation.key()) {
+            let old_row = normalize_row(table, old_row)?;
             for index in table
                 .indexes
                 .values()
                 .filter(|index| index.state != IndexState::Failed)
             {
-                result.push(IndexMutation::Delete {
-                    index: index.id.to_string(),
-                    key: encode_index_key(table, index, &old_row)?,
-                    row_key: row_key.clone(),
-                });
+                if let Some(key) = encode_index_key(table, index, &old_row)? {
+                    result.push(IndexMutation::Delete {
+                        index: index.id.to_string(),
+                        key,
+                        row_key: row_key.clone(),
+                    });
+                }
             }
         }
         if let Mutation::Put { row, .. } = mutation {
@@ -4706,11 +6498,13 @@ fn build_index_mutations(
                 .values()
                 .filter(|index| index.state != IndexState::Failed)
             {
-                result.push(IndexMutation::Put {
-                    index: index.id.to_string(),
-                    key: encode_index_key(table, index, row)?,
-                    row_key: row_key.clone(),
-                });
+                if let Some(key) = encode_index_key(table, index, row)? {
+                    result.push(IndexMutation::Put {
+                        index: index.id.to_string(),
+                        key,
+                        row_key: row_key.clone(),
+                    });
+                }
             }
         }
     }
@@ -4721,16 +6515,32 @@ fn encode_index_key(
     table: &TableCatalog,
     index: &IndexCatalog,
     row: &Row,
-) -> EngineResult<Vec<u8>> {
-    let values = index
-        .columns
-        .iter()
-        .map(|column| column_index(table, column).map(|position| &row[position]))
-        .collect::<EngineResult<Vec<_>>>()?;
+) -> EngineResult<Option<Vec<u8>>> {
+    let values = if index.key_expressions.is_empty() {
+        index
+            .columns
+            .iter()
+            .map(|column| column_index(table, column).map(|position| row[position].clone()))
+            .collect::<EngineResult<Vec<_>>>()?
+    } else {
+        let context = row_context(table, row, &[]);
+        if let Some(predicate) = &index.predicate
+            && context.evaluate(predicate)?.as_predicate()? != Some(true)
+        {
+            return Ok(None);
+        }
+        index
+            .key_expressions
+            .iter()
+            .map(|expression| context.evaluate(expression))
+            .collect::<EngineResult<Vec<_>>>()?
+    };
     serde_json::to_vec(&values)
+        .map(Some)
         .map_err(|error| EngineError::new("XX001", format!("encode index key: {error}")))
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_commit_constraints(
     catalog: &Catalog,
     database_id: Uuid,
@@ -4751,7 +6561,7 @@ fn validate_commit_constraints(
         .schemas
         .values()
         .flat_map(|schema| schema.tables.values())
-        .filter(|table| written_tables.contains(&table.id))
+        .filter(|table| written_tables.contains(&table.id) && !table.unique_constraints.is_empty())
     {
         let rows = runtime.scan_latest(table.id, &transaction.mutations);
         for constraint in &table.unique_constraints {
@@ -4770,6 +6580,39 @@ fn validate_commit_constraints(
                     {
                         return Err(EngineError::new("23505", "UNIQUE constraint is violated"));
                     }
+                }
+            }
+        }
+    }
+    for table in database
+        .schemas
+        .values()
+        .flat_map(|schema| schema.tables.values())
+        .filter(|table| written_tables.contains(&table.id))
+    {
+        let rows = runtime
+            .scan_latest(table.id, &transaction.mutations)
+            .into_iter()
+            .map(|(_, row)| normalize_row(table, row))
+            .collect::<EngineResult<Vec<_>>>()?;
+        for index in table
+            .indexes
+            .values()
+            .filter(|index| index.unique && index.state == IndexState::Ready)
+        {
+            let mut seen = HashSet::new();
+            for row in &rows {
+                let Some(key) = encode_index_key(table, index, row)? else {
+                    continue;
+                };
+                let values = serde_json::from_slice::<Vec<Value>>(&key).map_err(|error| {
+                    EngineError::new("XX001", format!("decode index key: {error}"))
+                })?;
+                if values.iter().any(Value::is_null) {
+                    continue;
+                }
+                if !seen.insert(key) {
+                    return Err(EngineError::new("23505", "UNIQUE index is violated"));
                 }
             }
         }

@@ -1,0 +1,22 @@
+{
+  "title": "NewerDB v0.1.0 release documentation",
+  "slug": "newerdb-release-v0-1",
+  "status": "ready_for_publish",
+  "approval": "user-authorized-for-github-publish",
+  "goal": "Prepare honest GitHub-facing documentation and release notes for the current NewerDB v0.1.0 preview.",
+  "packets": {
+    "WP-001": "completed",
+    "WP-002": "completed",
+    "WP-003": "pending"
+  },
+  "verification": {
+    "source_metadata": "checked",
+    "runtime_commands": "checked_against_source",
+    "performance_evidence": "checked",
+    "runtime_release_gate": "completed",
+    "artifact_checks": "completed",
+    "git_commit_and_tag": "pending",
+    "github_repository_and_release": "pending"
+  },
+  "scope": "Documentation and workflow records only; no tests or runtime changes in this packet."
+}

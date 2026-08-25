@@ -45,11 +45,15 @@ use crate::observability::{HealthState, Observability};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLIENT_READ_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 const AUTH_FAILURE_WINDOW: Duration = Duration::from_mins(1);
 const AUTH_BLOCK_DURATION: Duration = Duration::from_mins(1);
 const AUTH_MAX_FAILURES: u8 = 5;
 const AUTH_MAX_TRACKED_IDENTITIES: usize = 4096;
+const MAX_PREPARED_STATEMENTS: usize = 256;
+const MAX_PREPARED_STATEMENT_BYTES: usize = 8 * 1024 * 1024;
 const CHECKPOINT_WAL_BYTES: u64 = 256 * 1024 * 1024;
+const FULL_COMPACTION_INTERVAL: Duration = Duration::from_hours(6);
 
 #[derive(Clone)]
 struct Cancellation {
@@ -231,6 +235,8 @@ struct ServerConfig {
     metrics_listen: String,
     #[serde(default = "default_max_connections")]
     max_connections: usize,
+    #[serde(default = "default_client_read_timeout_seconds")]
+    client_read_timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,9 +251,22 @@ struct StorageConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(clippy::struct_field_names)]
 struct SecurityConfig {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
+    #[serde(default)]
+    tls_min_version: TlsMinimumVersion,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+enum TlsMinimumVersion {
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[default]
+    #[serde(rename = "1.3")]
+    Tls13,
 }
 
 fn default_listen() -> String {
@@ -264,6 +283,10 @@ fn default_region() -> String {
 
 const fn default_max_connections() -> usize {
     256
+}
+
+const fn default_client_read_timeout_seconds() -> u64 {
+    300
 }
 
 #[tokio::main]
@@ -340,11 +363,38 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         let mut last_checkpoint = Instant::now();
+        let mut last_compaction = Instant::now();
         interval.tick().await;
         loop {
             interval.tick().await;
-            if checkpoint_health.health() != HealthState::Ready {
-                break;
+            match checkpoint_health.health() {
+                HealthState::Fenced => break,
+                HealthState::Ready => {}
+                HealthState::Alive | HealthState::Recovering | HealthState::LeaseHolder => continue,
+            }
+            if let Err(error) = checkpoint_engine.maintain_pending_indexes().await {
+                if error.sqlstate == "57P03" {
+                    checkpoint_engine.fence().await;
+                    checkpoint_health.set_health(HealthState::Fenced);
+                    warn!(%error, "index maintenance lost the writer lease; node fenced itself");
+                    break;
+                }
+                warn!(%error, "background index maintenance failed");
+            }
+            if last_compaction.elapsed() >= FULL_COMPACTION_INTERVAL {
+                if let Err(error) = checkpoint_engine.compact_all().await {
+                    if error.sqlstate == "57P03" {
+                        checkpoint_engine.fence().await;
+                        checkpoint_health.set_health(HealthState::Fenced);
+                        warn!(%error, "compaction lost the writer lease; node fenced itself");
+                        break;
+                    }
+                    warn!(%error, "scheduled compaction failed");
+                } else {
+                    last_compaction = Instant::now();
+                    last_checkpoint = Instant::now();
+                }
+                continue;
             }
             if last_checkpoint.elapsed() < Duration::from_mins(1)
                 && checkpoint_engine.wal_tail_bytes() < CHECKPOINT_WAL_BYTES
@@ -373,6 +423,7 @@ async fn main() -> Result<()> {
 
     let mut connections = JoinSet::new();
     let connection_limit = Arc::new(Semaphore::new(config.server.max_connections));
+    let client_read_timeout = Duration::from_secs(config.server.client_read_timeout_seconds);
     let cancellations: CancellationRegistry = Arc::new(RwLock::new(HashMap::new()));
     let auth_limiter = Arc::new(AuthLimiter::default());
     loop {
@@ -405,6 +456,7 @@ async fn main() -> Result<()> {
                                     observability,
                                     cancellations,
                                     auth_limiter,
+                                    client_read_timeout,
                                 ).await
                             }
                             Ok(Err(error)) => Err(anyhow::Error::new(error).context("TLS handshake")),
@@ -418,6 +470,7 @@ async fn main() -> Result<()> {
                             observability,
                             cancellations,
                             auth_limiter,
+                            client_read_timeout,
                         ).await
                     };
                     if let Err(error) = result {
@@ -479,6 +532,14 @@ fn validate_config(config: &Config) -> Result<()> {
     if config.server.max_connections == 0 || config.server.max_connections > 256 {
         bail!("server.max_connections must be between 1 and 256");
     }
+    if config.server.client_read_timeout_seconds == 0
+        || config.server.client_read_timeout_seconds > MAX_CLIENT_READ_TIMEOUT_SECONDS
+    {
+        bail!("server.client_read_timeout_seconds must be between 1 and 86400");
+    }
+    if config.security.tls_client_ca.is_some() && !tls_configured {
+        bail!("security.tls_client_ca requires security.tls_cert and security.tls_key");
+    }
     config.storage.kernel_config()?;
     Ok(())
 }
@@ -496,10 +557,31 @@ fn load_tls_acceptor(config: &SecurityConfig) -> Result<Option<TlsAcceptor>> {
     ))
     .context("parse TLS private key")?
     .ok_or_else(|| anyhow::anyhow!("TLS private key file contains no supported key"))?;
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
-        .context("build TLS server configuration")?;
+    let builder = match config.tls_min_version {
+        TlsMinimumVersion::Tls12 => rustls::ServerConfig::builder_with_protocol_versions(&[
+            &rustls::version::TLS13,
+            &rustls::version::TLS12,
+        ]),
+        TlsMinimumVersion::Tls13 => {
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        }
+    };
+    let server_config = if let Some(client_ca_path) = &config.tls_client_ca {
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in load_certificates(client_ca_path)? {
+            roots
+                .add(certificate)
+                .context("add mTLS client trust anchor")?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .context("build mTLS client certificate verifier")?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    }
+    .with_single_cert(certificates, private_key)
+    .context("build TLS server configuration")?;
     Ok(Some(TlsAcceptor::from(Arc::new(server_config))))
 }
 
@@ -526,6 +608,20 @@ async fn read_handshake_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<F
         .map_err(Into::into)
 }
 
+async fn read_client_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    timeout: Duration,
+) -> std::result::Result<Frame, newerdb_protocol::ProtocolError> {
+    tokio::time::timeout(timeout, read_frame(stream))
+        .await
+        .map_err(|_| {
+            newerdb_protocol::ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "protocol read timed out",
+            ))
+        })?
+}
+
 async fn write_frame(
     stream: &mut (impl AsyncWrite + Unpin),
     frame: &Frame,
@@ -548,6 +644,7 @@ async fn serve_connection<S>(
     observability: Arc<Observability>,
     cancellations: CancellationRegistry,
     auth_limiter: Arc<AuthLimiter>,
+    client_read_timeout: Duration,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -637,7 +734,7 @@ where
         write_ready(&mut stream, hello.request_id, &session).await?;
 
         loop {
-            let frame = match read_frame(&mut stream).await {
+            let frame = match read_client_frame(&mut stream, client_read_timeout).await {
                 Ok(frame) => frame,
                 Err(newerdb_protocol::ProtocolError::Io(error))
                     if matches!(
@@ -670,6 +767,32 @@ where
                     .await?;
                 }
                 Message::Prepare { name, sql } => {
+                    let existing_bytes = session
+                        .prepared
+                        .get(&name)
+                        .map_or(0, |existing| name.len().saturating_add(existing.len()));
+                    let prepared_bytes = session
+                        .prepared
+                        .iter()
+                        .map(|(name, sql)| name.len().saturating_add(sql.len()))
+                        .sum::<usize>()
+                        .saturating_sub(existing_bytes)
+                        .saturating_add(name.len())
+                        .saturating_add(sql.len());
+                    if (!session.prepared.contains_key(&name)
+                        && session.prepared.len() >= MAX_PREPARED_STATEMENTS)
+                        || prepared_bytes > MAX_PREPARED_STATEMENT_BYTES
+                    {
+                        write_protocol_error(
+                            &mut stream,
+                            frame.request_id,
+                            "54000",
+                            "prepared statement capacity exceeded",
+                        )
+                        .await?;
+                        write_ready(&mut stream, frame.request_id, &session).await?;
+                        continue;
+                    }
                     match newerdb_sql::parse(&sql) {
                         Ok(_) => {
                             session.prepared.insert(name, sql);
@@ -1092,6 +1215,7 @@ mod tests {
                 allow_insecure_remote,
                 metrics_listen: "127.0.0.1:7433".to_owned(),
                 max_connections,
+                client_read_timeout_seconds: default_client_read_timeout_seconds(),
             },
             storage: StorageConfig {
                 backend: "fs".to_owned(),
@@ -1103,6 +1227,8 @@ mod tests {
             security: SecurityConfig {
                 tls_cert: tls_cert.map(PathBuf::from),
                 tls_key: tls_key.map(PathBuf::from),
+                tls_client_ca: None,
+                tls_min_version: TlsMinimumVersion::default(),
             },
         }
     }
@@ -1169,6 +1295,8 @@ mod tests {
         let config = SecurityConfig {
             tls_cert: Some(PathBuf::from("server.crt")),
             tls_key: None,
+            tls_client_ca: None,
+            tls_min_version: TlsMinimumVersion::default(),
         };
         assert!(load_tls_acceptor(&config).is_err());
     }

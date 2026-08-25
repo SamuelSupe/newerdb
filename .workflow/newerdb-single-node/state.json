@@ -11,7 +11,8 @@
     "WP-003": "in_progress",
     "WP-004": "in_progress",
     "WP-005": "in_progress",
-    "WP-006": "in_progress"
+    "WP-006": "in_progress",
+    "WP-007": "in_progress"
   },
-  "verification": "full-workspace-188-passed-0-failed-1-ignored; durable-recovery-29; storage-15; engine-behavior-73; order-by-spill-5; distinct-spill-2; set-operation-spill-streaming-3; streaming-hash-probe-3; row-store-spill-cleanup-passed; sql-cargo-fuzz-60s-passed; strict-all-target-clippy-fmt-passed; bounded-s3-temporary-retry-gates-passed; minio-expanded-physical-index-handoff-passed; minio-network-partition-passed; minio-snapshot-prune-restore-isolation-passed; tls-auth-cancel-limiter-expiry-runtime-passed; minio-100k-256-64-60s-saturation-passed; formal-scale-wan-provider-security-protocol-fuzz-soak-pending"
+  "verification": "rust-1.97.1-bookworm; fmt-passed; strict-all-target-clippy-passed; full-workspace-215-passed-0-failed-1-ignored; durable-recovery-34; storage-17; engine-behavior-87; order-by-spill-5; distinct-spill-2; set-operation-spill-streaming-3; streaming-hash-probe-3; row-store-spill-cleanup-passed; h013-correlated-in-exists-scalar-cross-inner-left-lateral-grouped-window-passed; h013-fk-restrict-no-action-cascade-set-null-self-reference-passed; h013-row-statement-triggers-no-transition-tables; h013-catalog-only-transactional-ddl-bounded; regular-create-index-synchronous-concurrent-background-completion; sql-cargo-fuzz-60s-passed; protocol-frame-cargo-fuzz-60s-passed; p1-security-mtls-tls12-timeout-reconnect-prepared-count-and-bytes-passed; p1-partitioned-hash-window-focused-tests-passed; bounded-s3-temporary-retry-gates-passed; minio-expanded-physical-index-handoff-passed; minio-network-partition-passed; minio-snapshot-prune-restore-isolation-passed; tls-auth-cancel-limiter-expiry-runtime-passed; minio-100k-256-64-60s-saturation-passed; formal-10m-pass; background-index-completion-6h-compaction-scheduling-recorded; release-ops-bounded-local-artifacts-present; release-ops-container-build-user-help-pass; 1tib-60s-takeover-pending; wan-provider-broader-security-fuzz-soak-pending"
 }
