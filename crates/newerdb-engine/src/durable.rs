@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     sync::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -29,10 +30,11 @@ use newerdb_sql::Expr;
 
 const CATALOG_TABLE: &str = "__NEWERDB_CATALOG";
 const CATALOG_KEY: &[u8] = b"catalog-v1";
-const TARGET_SST_BLOCK_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 512 * 1024 * 1024;
+const TARGET_SST_BLOCK_BYTES: usize = 512 * 1024;
+const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const SST_BLOCK_CACHE_SHARDS: usize = 64;
 const L0_COMPACTION_TRIGGER_FILES: usize = 8;
-const MAX_SST_LEVEL: u32 = 4;
+const MAX_SST_LEVEL: u32 = 32;
 const RECOVERY_STAT_CONCURRENCY: usize = 64;
 
 pub(crate) type CheckpointEntry = (Key, Option<Row>);
@@ -104,7 +106,7 @@ pub(crate) struct DurableState {
     databases: RwLock<HashMap<Uuid, DatabaseStore>>,
     lazy_tables: RwLock<HashMap<(Uuid, Uuid), LazyTable>>,
     checkpoint_loads: StdMutex<HashMap<Uuid, Arc<AtomicUsize>>>,
-    block_cache: Mutex<SstBlockCache>,
+    block_cache: SstBlockCache,
     block_loads: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
     wal_tail_bytes: AtomicU64,
 }
@@ -130,14 +132,23 @@ struct LazyTable {
     index_files: HashMap<Uuid, Vec<ManifestIndexFile>>,
 }
 
-fn next_compaction_level(table: &LazyTable) -> u32 {
-    table
-        .files
-        .iter()
-        .filter(|file| file.level > 0)
-        .map(|file| file.level)
-        .max()
-        .map_or(1, |level| level.saturating_add(1).min(MAX_SST_LEVEL))
+fn l0_compaction_target_level(table: &LazyTable) -> Option<u32> {
+    (2..=MAX_SST_LEVEL).find(|level| {
+        !table.files.iter().any(|file| file.level == *level)
+            && !table
+                .index_files
+                .values()
+                .flatten()
+                .any(|file| file.level == *level)
+    })
+}
+
+fn l0_compaction_source_level(level: u32, target_level: u32) -> bool {
+    level == 0 || (level >= 2 && level < target_level)
+}
+
+fn retained_after_l0_compaction(level: u32, target_level: u32) -> bool {
+    level == 1 || level > target_level
 }
 
 fn merge_latest_index_entry(
@@ -197,14 +208,14 @@ struct CachedSstBlock {
 }
 
 #[derive(Debug)]
-struct SstBlockCache {
+struct SstBlockCacheShard {
     max_bytes: usize,
     current_bytes: usize,
     access_clock: u64,
     entries: HashMap<String, CachedSstBlock>,
 }
 
-impl SstBlockCache {
+impl SstBlockCacheShard {
     fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
@@ -259,6 +270,53 @@ impl SstBlockCache {
 
     fn usage(&self) -> (usize, usize) {
         (self.current_bytes, self.max_bytes)
+    }
+}
+
+#[derive(Debug)]
+struct SstBlockCache {
+    max_bytes: usize,
+    shards: Vec<Mutex<SstBlockCacheShard>>,
+}
+
+impl SstBlockCache {
+    fn new(max_bytes: usize) -> Self {
+        let bytes_per_shard = max_bytes / SST_BLOCK_CACHE_SHARDS;
+        let remainder = max_bytes % SST_BLOCK_CACHE_SHARDS;
+        let shards = (0..SST_BLOCK_CACHE_SHARDS)
+            .map(|index| {
+                let shard_bytes = bytes_per_shard + usize::from(index < remainder);
+                Mutex::new(SstBlockCacheShard::new(shard_bytes))
+            })
+            .collect();
+        Self { max_bytes, shards }
+    }
+
+    fn shard(&self, key: &str) -> &Mutex<SstBlockCacheShard> {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let index = usize::try_from(hasher.finish()).unwrap_or(usize::MAX) % self.shards.len();
+        &self.shards[index]
+    }
+
+    async fn get(&self, key: &str, checksum: &str) -> Option<Arc<SstTableBlock>> {
+        self.shard(key).lock().await.get(key, checksum)
+    }
+
+    async fn insert(&self, key: String, checksum: String, block: Arc<SstTableBlock>, bytes: usize) {
+        self.shard(&key)
+            .lock()
+            .await
+            .insert(key, checksum, block, bytes);
+    }
+
+    async fn usage(&self) -> (usize, usize) {
+        let mut current_bytes = 0_usize;
+        for shard in &self.shards {
+            let (shard_bytes, _) = shard.lock().await.usage();
+            current_bytes = current_bytes.saturating_add(shard_bytes);
+        }
+        (current_bytes, self.max_bytes)
     }
 }
 
@@ -336,7 +394,7 @@ impl DurableState {
             databases: RwLock::new(HashMap::new()),
             lazy_tables: RwLock::new(HashMap::new()),
             checkpoint_loads: StdMutex::new(HashMap::new()),
-            block_cache: Mutex::new(SstBlockCache::new(DEFAULT_SST_BLOCK_CACHE_BYTES)),
+            block_cache: SstBlockCache::new(DEFAULT_SST_BLOCK_CACHE_BYTES),
             block_loads: StdMutex::new(HashMap::new()),
             wal_tail_bytes: AtomicU64::new(0),
         });
@@ -592,8 +650,12 @@ impl DurableState {
                 {
                     return Some(*table_id);
                 }
-                (table.files.is_empty() || table.files.iter().all(|file| file.level == 0))
-                    .then_some(*table_id)
+                let l0_files = table.files.iter().filter(|file| file.level == 0).count();
+                (table.files.is_empty()
+                    || table.files.iter().all(|file| file.level == 0)
+                    || (l0_files >= L0_COMPACTION_TRIGGER_FILES
+                        && l0_compaction_target_level(table).is_none()))
+                .then_some(*table_id)
             })
             .collect()
     }
@@ -612,6 +674,7 @@ impl DurableState {
                     .iter()
                     .all(|index_id| table.index_files.contains_key(index_id))
                     && table.files.iter().any(|file| file.level > 0)
+                    && l0_compaction_target_level(table).is_some()
                     && table.files.iter().filter(|file| file.level == 0).count()
                         >= L0_COMPACTION_TRIGGER_FILES)
                     .then_some(*table_id)
@@ -663,25 +726,17 @@ impl DurableState {
             indexes,
         } in tables
         {
-            let compacted_level = previous.get(&table_id).map_or(1, next_compaction_level);
             let (table_files, table_summaries, mut table_loaded) = if let Some(rows) = full_rows {
                 index_files.extend(
-                    self.write_full_index_ssts(
-                        database_id,
-                        table_id,
-                        sequence,
-                        compacted_level,
-                        &rows,
-                        &indexes,
-                    )
-                    .await?,
+                    self.write_full_index_ssts(database_id, table_id, sequence, 1, &rows, &indexes)
+                        .await?,
                 );
                 let (files, summaries) = self
                     .write_sst_entries(
                         database_id,
                         table_id,
                         sequence,
-                        compacted_level,
+                        1,
                         rows.into_iter()
                             .map(|(key, row)| (key, Some(row)))
                             .collect(),
@@ -708,22 +763,15 @@ impl DurableState {
                     .filter_map(|(key, row)| row.map(|row| (key, row)))
                     .collect::<Vec<_>>();
                 index_files.extend(
-                    self.write_full_index_ssts(
-                        database_id,
-                        table_id,
-                        sequence,
-                        compacted_level,
-                        &rows,
-                        &indexes,
-                    )
-                    .await?,
+                    self.write_full_index_ssts(database_id, table_id, sequence, 1, &rows, &indexes)
+                        .await?,
                 );
                 let (files, summaries) = self
                     .write_sst_entries(
                         database_id,
                         table_id,
                         sequence,
-                        compacted_level,
+                        1,
                         rows.into_iter()
                             .map(|(key, row)| (key, Some(row)))
                             .collect(),
@@ -738,6 +786,10 @@ impl DurableState {
                         "L0 compaction is missing its previous table manifest",
                     )
                 })?;
+                let compacted_l0_level =
+                    l0_compaction_target_level(&previous).ok_or_else(|| {
+                        EngineError::new("XX001", "L0 compaction has no available target level")
+                    })?;
                 let compacted_changes = self
                     .merge_checkpoint_rows(
                         database_id,
@@ -747,7 +799,9 @@ impl DurableState {
                         previous
                             .files
                             .iter()
-                            .filter(|file| file.level == 0)
+                            .filter(|file| {
+                                l0_compaction_source_level(file.level, compacted_l0_level)
+                            })
                             .cloned()
                             .collect(),
                         changes,
@@ -760,7 +814,7 @@ impl DurableState {
                 let retained_row_keys = previous
                     .files
                     .iter()
-                    .filter(|file| file.level > 0)
+                    .filter(|file| retained_after_l0_compaction(file.level, compacted_l0_level))
                     .map(|file| file.key.clone())
                     .collect::<HashSet<_>>();
                 let compacted_index_files = self
@@ -773,7 +827,13 @@ impl DurableState {
                         &indexes,
                     )
                     .await?;
-                files.extend(previous.files.iter().filter(|file| file.level > 0).cloned());
+                files.extend(
+                    previous
+                        .files
+                        .iter()
+                        .filter(|file| retained_after_l0_compaction(file.level, compacted_l0_level))
+                        .cloned(),
+                );
                 index_summaries.extend(
                     previous
                         .index_summaries
@@ -787,7 +847,7 @@ impl DurableState {
                         .iter()
                         .filter(|(index_id, _)| active_indexes.contains(index_id))
                         .flat_map(|(_, files)| files.iter())
-                        .filter(|file| file.level > 0)
+                        .filter(|file| retained_after_l0_compaction(file.level, compacted_l0_level))
                         .cloned(),
                 );
                 index_files.extend(compacted_index_files);
@@ -796,7 +856,7 @@ impl DurableState {
                         database_id,
                         table_id,
                         sequence,
-                        0,
+                        compacted_l0_level,
                         compacted_changes,
                         &indexes,
                     )
@@ -995,11 +1055,17 @@ impl DurableState {
         changes: &[(u64, IndexMutation)],
         indexes: &[CheckpointIndex],
     ) -> EngineResult<Vec<ManifestIndexFile>> {
+        let compacted_level = l0_compaction_target_level(previous).ok_or_else(|| {
+            EngineError::new("XX001", "index L0 compaction has no available target level")
+        })?;
         let mut files = Vec::new();
         for index in indexes {
             let mut latest = std::collections::BTreeMap::new();
             if let Some(previous_files) = previous.index_files.get(&index.index_id) {
-                for file in previous_files.iter().filter(|file| file.level == 0) {
+                for file in previous_files
+                    .iter()
+                    .filter(|file| l0_compaction_source_level(file.level, compacted_level))
+                {
                     let block = self
                         .read_index_sst_file(
                             database_id,
@@ -1009,8 +1075,8 @@ impl DurableState {
                             file,
                         )
                         .await?;
-                    for entry in block.entries {
-                        merge_latest_index_entry(&mut latest, entry)?;
+                    for entry in &block.entries {
+                        merge_latest_index_entry(&mut latest, entry.clone())?;
                     }
                 }
             }
@@ -1047,7 +1113,7 @@ impl DurableState {
                         table_id,
                         index.index_id,
                         sequence,
-                        0,
+                        compacted_level,
                         latest.into_values().collect(),
                     )
                     .await?,
@@ -1120,8 +1186,8 @@ impl DurableState {
                 level,
                 min_key,
                 max_key,
-                bloom_filter: if level == 0 { bloom_filter } else { Vec::new() },
-                bloom_hashes: if level == 0 { bloom_hashes } else { 0 },
+                bloom_filter: if level == 1 { Vec::new() } else { bloom_filter },
+                bloom_hashes: if level == 1 { 0 } else { bloom_hashes },
                 row_count,
                 size_bytes: u64::try_from(object.data.len())
                     .map_err(|_| EngineError::new("XX001", "SST size overflow"))?,
@@ -1311,23 +1377,24 @@ impl DurableState {
         database_id: Uuid,
         table_id: Uuid,
     ) -> EngineResult<Option<Vec<LoadedCheckpointBlock>>> {
-        let Some(lazy) = self
-            .lazy_tables
-            .read()
-            .await
-            .get(&(database_id, table_id))
-            .cloned()
-        else {
-            return Ok(None);
+        let (sequence, files) = {
+            let lazy_tables = self.lazy_tables.read().await;
+            let Some(lazy) = lazy_tables.get(&(database_id, table_id)) else {
+                return Ok(None);
+            };
+            (
+                lazy.sequence,
+                lazy.files
+                    .iter()
+                    .filter(|file| !lazy.loaded_files.contains(&file.key))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
         };
         let mut blocks = Vec::new();
-        for file in lazy
-            .files
-            .iter()
-            .filter(|file| !lazy.loaded_files.contains(&file.key))
-        {
+        for file in &files {
             let block = self
-                .read_sst_file(database_id, table_id, lazy.sequence, file)
+                .read_sst_file(database_id, table_id, sequence, file)
                 .await?;
             blocks.push(loaded_checkpoint_block(&block));
         }
@@ -1340,22 +1407,17 @@ impl DurableState {
         table_id: Uuid,
         keys: &[Key],
     ) -> EngineResult<Option<Vec<LoadedCheckpointBlock>>> {
-        let Some(lazy) = self
-            .lazy_tables
-            .read()
-            .await
-            .get(&(database_id, table_id))
-            .cloned()
-        else {
-            return Ok(None);
+        let (sequence, files) = {
+            let lazy_tables = self.lazy_tables.read().await;
+            let Some(lazy) = lazy_tables.get(&(database_id, table_id)) else {
+                return Ok(None);
+            };
+            (lazy.sequence, manifest_files_for_keys(lazy, keys))
         };
         let mut blocks = Vec::new();
-        for file in lazy.files.iter().filter(|file| {
-            !lazy.loaded_files.contains(&file.key)
-                && keys.iter().any(|key| manifest_file_contains(file, &key.0))
-        }) {
+        for file in &files {
             let block = self
-                .read_sst_file(database_id, table_id, lazy.sequence, file)
+                .read_sst_file(database_id, table_id, sequence, file)
                 .await?;
             blocks.push(loaded_checkpoint_keys(&block, keys));
         }
@@ -1370,25 +1432,27 @@ impl DurableState {
         key: &[u8],
         read_sequence: u64,
     ) -> EngineResult<Option<Vec<Key>>> {
-        let Some(lazy) = self
-            .lazy_tables
-            .read()
-            .await
-            .get(&(database_id, table_id))
-            .cloned()
-        else {
-            return Ok(Some(Vec::new()));
-        };
-        let Some(files) = lazy.index_files.get(&index_id) else {
-            return Ok(None);
+        let (sequence, files) = {
+            let lazy_tables = self.lazy_tables.read().await;
+            let Some(lazy) = lazy_tables.get(&(database_id, table_id)) else {
+                return Ok(Some(Vec::new()));
+            };
+            let Some(files) = lazy.index_files.get(&index_id) else {
+                return Ok(None);
+            };
+            (
+                lazy.sequence,
+                files
+                    .iter()
+                    .filter(|file| manifest_index_file_contains(file, key))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
         };
         let mut entries = std::collections::BTreeMap::<Vec<u8>, (u64, bool)>::new();
-        for file in files
-            .iter()
-            .filter(|file| file.level == 0 || manifest_index_file_contains(file, key))
-        {
+        for file in &files {
             let block = self
-                .read_index_sst_file(database_id, table_id, index_id, lazy.sequence, file)
+                .read_index_sst_file(database_id, table_id, index_id, sequence, file)
                 .await?;
             for entry in block
                 .entries
@@ -1426,27 +1490,34 @@ impl DurableState {
         index_id: Uuid,
         key: &[u8],
     ) -> EngineResult<Option<(Vec<LoadedCheckpointBlock>, Vec<String>)>> {
-        let Some(lazy) = self
-            .lazy_tables
-            .read()
-            .await
-            .get(&(database_id, table_id))
-            .cloned()
-        else {
-            return Ok(None);
+        let (sequence, files) = {
+            let lazy_tables = self.lazy_tables.read().await;
+            let Some(lazy) = lazy_tables.get(&(database_id, table_id)) else {
+                return Ok(None);
+            };
+            let summaries = lazy.index_summaries.get(&index_id);
+            (
+                lazy.sequence,
+                lazy.files
+                    .iter()
+                    .filter(|file| {
+                        !lazy.loaded_files.contains(&file.key)
+                            && (file.level == 0
+                                || summaries
+                                    .and_then(|summaries| summaries.get(&file.key))
+                                    .is_none_or(|summary| {
+                                        manifest_index_summary_contains(summary, key)
+                                    }))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
         };
-        let summaries = lazy.index_summaries.get(&index_id);
         let mut blocks = Vec::new();
         let mut loaded = Vec::new();
-        for file in lazy.files.iter().filter(|file| {
-            !lazy.loaded_files.contains(&file.key)
-                && (file.level == 0
-                    || summaries
-                        .and_then(|summaries| summaries.get(&file.key))
-                        .is_none_or(|summary| manifest_index_summary_contains(summary, key)))
-        }) {
+        for file in &files {
             let block = self
-                .read_sst_file(database_id, table_id, lazy.sequence, file)
+                .read_sst_file(database_id, table_id, sequence, file)
                 .await?;
             blocks.push(loaded_checkpoint_block(&block));
             loaded.push(file.key.clone());
@@ -1461,7 +1532,7 @@ impl DurableState {
         index_id: Uuid,
         sequence: u64,
         file: &ManifestIndexFile,
-    ) -> EngineResult<SstIndexBlock> {
+    ) -> EngineResult<Arc<SstIndexBlock>> {
         let encoded = self
             .storage
             .read_immutable_object(&file.key)
@@ -1486,7 +1557,7 @@ impl DurableState {
         let block: SstIndexBlock = serde_json::from_slice(&envelope.payload)
             .map_err(|error| EngineError::new("XX001", format!("decode index SST: {error}")))?;
         validate_index_sst_block(&block, database_id, table_id, index_id, sequence, file)?;
-        Ok(block)
+        Ok(Arc::new(block))
     }
 
     async fn read_sst_file(
@@ -1496,14 +1567,14 @@ impl DurableState {
         sequence: u64,
         file: &ManifestFile,
     ) -> EngineResult<Arc<SstTableBlock>> {
-        if let Some(block) = self.block_cache.lock().await.get(&file.key, &file.checksum) {
+        if let Some(block) = self.block_cache.get(&file.key, &file.checksum).await {
             self.storage.metrics().record_block_cache_access(true);
             validate_cached_sst_block(&block, database_id, table_id, sequence, file)?;
             return Ok(block);
         }
         let load_lock = self.block_load_lock(&file.key);
         let _load_guard = load_lock.lock().await;
-        if let Some(block) = self.block_cache.lock().await.get(&file.key, &file.checksum) {
+        if let Some(block) = self.block_cache.get(&file.key, &file.checksum).await {
             self.storage.metrics().record_block_cache_access(true);
             validate_cached_sst_block(&block, database_id, table_id, sequence, file)?;
             return Ok(block);
@@ -1512,12 +1583,14 @@ impl DurableState {
         let (block, payload_bytes) = self
             .read_sst_file_from_storage(database_id, table_id, sequence, file)
             .await?;
-        self.block_cache.lock().await.insert(
-            file.key.clone(),
-            file.checksum.clone(),
-            block.clone(),
-            payload_bytes,
-        );
+        self.block_cache
+            .insert(
+                file.key.clone(),
+                file.checksum.clone(),
+                block.clone(),
+                payload_bytes,
+            )
+            .await;
         Ok(block)
     }
 
@@ -1779,7 +1852,7 @@ impl DurableState {
     }
 
     pub async fn block_cache_usage(&self) -> (usize, usize) {
-        self.block_cache.lock().await.usage()
+        self.block_cache.usage().await
     }
 
     pub fn acknowledge_wal_tail_bytes(&self, bytes: u64) {
@@ -1918,7 +1991,7 @@ fn group_manifest_files(
         }
         tables.entry(table_id).or_default().push(file.clone());
     }
-    for files in tables.values() {
+    for files in tables.values_mut() {
         for level in 1..=MAX_SST_LEVEL {
             let mut ranges = files
                 .iter()
@@ -1933,6 +2006,12 @@ fn group_manifest_files(
                 ));
             }
         }
+        files.sort_unstable_by(|left, right| {
+            left.level
+                .cmp(&right.level)
+                .then_with(|| left.min_key.cmp(&right.min_key))
+                .then_with(|| left.key.cmp(&right.key))
+        });
     }
     Ok(())
 }
@@ -2360,6 +2439,46 @@ fn manifest_file_contains(file: &ManifestFile, key: &[u8]) -> bool {
         && bloom_filter_might_contain(&file.bloom_filter, file.bloom_hashes, key)
 }
 
+fn manifest_files_for_keys(lazy: &LazyTable, keys: &[Key]) -> Vec<ManifestFile> {
+    let mut selected = BTreeSet::new();
+    let l0_end = lazy.files.partition_point(|file| file.level == 0);
+    for (index, file) in lazy.files[..l0_end].iter().enumerate() {
+        if !lazy.loaded_files.contains(&file.key)
+            && keys.iter().any(|key| manifest_file_contains(file, &key.0))
+        {
+            selected.insert(index);
+        }
+    }
+
+    for level in 1..=MAX_SST_LEVEL {
+        let start = lazy.files.partition_point(|file| file.level < level);
+        let end = lazy.files.partition_point(|file| file.level <= level);
+        let files = &lazy.files[start..end];
+        for key in keys {
+            let upper = files.partition_point(|file| {
+                file.min_key
+                    .as_deref()
+                    .is_none_or(|minimum| minimum <= key.0.as_slice())
+            });
+            let Some(offset) = upper.checked_sub(1) else {
+                continue;
+            };
+            let file = &files[offset];
+            if file.row_count != 0
+                && !lazy.loaded_files.contains(&file.key)
+                && manifest_file_contains(file, &key.0)
+            {
+                selected.insert(start + offset);
+            }
+        }
+    }
+
+    selected
+        .into_iter()
+        .map(|index| lazy.files[index].clone())
+        .collect()
+}
+
 fn manifest_index_file_contains(file: &ManifestIndexFile, key: &[u8]) -> bool {
     file.min_key.as_deref().is_none_or(|minimum| key >= minimum)
         && file.max_key.as_deref().is_none_or(|maximum| key <= maximum)
@@ -2606,8 +2725,8 @@ mod sst_block_cache_tests {
     }
 
     #[test]
-    fn sst_block_cache_enforces_lru_bound_and_rejects_oversize() {
-        let mut cache = SstBlockCache::new(8);
+    fn sst_block_cache_shard_enforces_lru_bound_and_rejects_oversize() {
+        let mut cache = SstBlockCacheShard::new(8);
         let block = block();
         cache.insert("a".to_owned(), "sum-a".to_owned(), block.clone(), 4);
         cache.insert("b".to_owned(), "sum-b".to_owned(), block.clone(), 4);

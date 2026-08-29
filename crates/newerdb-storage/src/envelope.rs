@@ -61,7 +61,10 @@ impl ObjectKind {
     }
 
     pub(crate) const fn compress(self) -> bool {
-        matches!(self, Self::WalBatch | Self::WalTransaction | Self::Sst)
+        matches!(
+            self,
+            Self::Manifest | Self::WalBatch | Self::WalTransaction | Self::Sst
+        )
     }
 }
 
@@ -232,6 +235,15 @@ mod tests {
     fn wal_payload_is_zstd_compressed_and_round_trips() {
         let payload = vec![b'a'; 4096];
         let encoded = encode_envelope(ObjectKind::WalBatch, &payload).expect("encode");
+        let decoded = decode_envelope(&encoded).expect("decode");
+        assert!(decoded.header.compressed);
+        assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn manifest_payload_is_zstd_compressed_and_round_trips() {
+        let payload = vec![b'a'; 4096];
+        let encoded = encode_envelope(ObjectKind::Manifest, &payload).expect("encode");
         let decoded = decode_envelope(&encoded).expect("decode");
         assert!(decoded.header.compressed);
         assert_eq!(decoded.payload, payload);

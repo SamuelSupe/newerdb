@@ -34,6 +34,11 @@ pub struct Observability {
     pub query_errors_total: AtomicU64,
     pub commits_total: AtomicU64,
     pub fenced_total: AtomicU64,
+    checkpoint_in_progress: AtomicU8,
+    checkpoint_success_total: AtomicU64,
+    checkpoint_failure_total: AtomicU64,
+    checkpoint_duration_us_total: AtomicU64,
+    checkpoint_last_duration_us: AtomicU64,
     query_duration_buckets: [AtomicU64; 8],
     query_duration_us_total: AtomicU64,
     storage_metrics: RwLock<Option<StorageMetrics>>,
@@ -51,6 +56,11 @@ impl Observability {
             query_errors_total: AtomicU64::new(0),
             commits_total: AtomicU64::new(0),
             fenced_total: AtomicU64::new(0),
+            checkpoint_in_progress: AtomicU8::new(0),
+            checkpoint_success_total: AtomicU64::new(0),
+            checkpoint_failure_total: AtomicU64::new(0),
+            checkpoint_duration_us_total: AtomicU64::new(0),
+            checkpoint_last_duration_us: AtomicU64::new(0),
             query_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             query_duration_us_total: AtomicU64::new(0),
             storage_metrics: RwLock::new(None),
@@ -105,6 +115,26 @@ impl Observability {
         self.query_duration_buckets[7].fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn start_checkpoint(&self) {
+        self.checkpoint_in_progress.store(1, Ordering::Release);
+    }
+
+    pub fn finish_checkpoint(&self, duration: std::time::Duration, success: bool) {
+        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        self.checkpoint_last_duration_us
+            .store(micros, Ordering::Relaxed);
+        self.checkpoint_duration_us_total
+            .fetch_add(micros, Ordering::Relaxed);
+        if success {
+            self.checkpoint_success_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.checkpoint_failure_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.checkpoint_in_progress.store(0, Ordering::Release);
+    }
+
     fn metrics(&self) -> String {
         let ready = u8::from(self.health() == HealthState::Ready);
         let mut metrics = format!(
@@ -122,7 +152,12 @@ impl Observability {
                 "# TYPE newerdb_commits_total counter\n",
                 "newerdb_commits_total {commits}\n",
                 "# TYPE newerdb_fenced_total counter\n",
-                "newerdb_fenced_total {fenced}\n"
+                "newerdb_fenced_total {fenced}\n",
+                "# TYPE newerdb_checkpoint_in_progress gauge\n",
+                "newerdb_checkpoint_in_progress {checkpoint_in_progress}\n",
+                "# TYPE newerdb_checkpoints_total counter\n",
+                "newerdb_checkpoints_total{{result=\"success\"}} {checkpoint_success}\n",
+                "newerdb_checkpoints_total{{result=\"failure\"}} {checkpoint_failure}\n"
             ),
             ready = ready,
             connections = self.connections_total.load(Ordering::Relaxed),
@@ -131,6 +166,9 @@ impl Observability {
             query_errors = self.query_errors_total.load(Ordering::Relaxed),
             commits = self.commits_total.load(Ordering::Relaxed),
             fenced = self.fenced_total.load(Ordering::Relaxed),
+            checkpoint_in_progress = self.checkpoint_in_progress.load(Ordering::Acquire),
+            checkpoint_success = self.checkpoint_success_total.load(Ordering::Relaxed),
+            checkpoint_failure = self.checkpoint_failure_total.load(Ordering::Relaxed),
         );
         metrics.push_str("# TYPE newerdb_health_state gauge\n");
         for state in [
@@ -167,6 +205,28 @@ impl Observability {
             self.query_duration_buckets[7].load(Ordering::Relaxed),
             format_args!("{}.{:06}", duration_us / 1_000_000, duration_us % 1_000_000),
             self.query_duration_buckets[7].load(Ordering::Relaxed)
+        )
+        .expect("writing metrics to a String cannot fail");
+        let checkpoint_duration_us = self.checkpoint_duration_us_total.load(Ordering::Relaxed);
+        let checkpoint_count = self
+            .checkpoint_success_total
+            .load(Ordering::Relaxed)
+            .saturating_add(self.checkpoint_failure_total.load(Ordering::Relaxed));
+        let checkpoint_last_duration_us = self.checkpoint_last_duration_us.load(Ordering::Relaxed);
+        write!(
+            metrics,
+            concat!(
+                "# TYPE newerdb_checkpoint_duration_seconds summary\n",
+                "newerdb_checkpoint_duration_seconds_sum {}.{:06}\n",
+                "newerdb_checkpoint_duration_seconds_count {}\n",
+                "# TYPE newerdb_checkpoint_last_duration_seconds gauge\n",
+                "newerdb_checkpoint_last_duration_seconds {}.{:06}\n"
+            ),
+            checkpoint_duration_us / 1_000_000,
+            checkpoint_duration_us % 1_000_000,
+            checkpoint_count,
+            checkpoint_last_duration_us / 1_000_000,
+            checkpoint_last_duration_us % 1_000_000,
         )
         .expect("writing metrics to a String cannot fail");
         self.append_storage_metrics(&mut metrics);
@@ -331,6 +391,29 @@ mod tests {
         assert!(metrics.contains("newerdb_query_duration_seconds_bucket{le=\"+Inf\"} 2\n"));
         assert!(metrics.contains("newerdb_query_duration_seconds_sum 0.014500\n"));
         assert!(metrics.contains("newerdb_query_duration_seconds_count 2\n"));
+    }
+
+    #[test]
+    fn metrics_report_checkpoint_state_outcomes_and_duration() {
+        let state = Observability::new();
+        state.start_checkpoint();
+        assert!(
+            state
+                .metrics()
+                .contains("newerdb_checkpoint_in_progress 1\n")
+        );
+
+        state.finish_checkpoint(Duration::from_millis(1_250), true);
+        state.start_checkpoint();
+        state.finish_checkpoint(Duration::from_millis(250), false);
+
+        let metrics = state.metrics();
+        assert!(metrics.contains("newerdb_checkpoint_in_progress 0\n"));
+        assert!(metrics.contains("newerdb_checkpoints_total{result=\"success\"} 1\n"));
+        assert!(metrics.contains("newerdb_checkpoints_total{result=\"failure\"} 1\n"));
+        assert!(metrics.contains("newerdb_checkpoint_duration_seconds_sum 1.500000\n"));
+        assert!(metrics.contains("newerdb_checkpoint_duration_seconds_count 2\n"));
+        assert!(metrics.contains("newerdb_checkpoint_last_duration_seconds 0.250000\n"));
     }
 
     #[tokio::test]

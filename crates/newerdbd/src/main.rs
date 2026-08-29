@@ -54,6 +54,8 @@ const MAX_PREPARED_STATEMENTS: usize = 256;
 const MAX_PREPARED_STATEMENT_BYTES: usize = 8 * 1024 * 1024;
 const CHECKPOINT_WAL_BYTES: u64 = 256 * 1024 * 1024;
 const FULL_COMPACTION_INTERVAL: Duration = Duration::from_hours(6);
+const RECOVERY_LEASE_WAIT_TIMEOUT: Duration = Duration::from_mins(1);
+const RECOVERY_LEASE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Cancellation {
@@ -322,18 +324,25 @@ async fn main() -> Result<()> {
     let bootstrap_user = env::var("NEWERDB_BOOTSTRAP_USER").unwrap_or_else(|_| "ADMIN".to_owned());
     let bootstrap_password = env::var("NEWERDB_BOOTSTRAP_PASSWORD")
         .context("NEWERDB_BOOTSTRAP_PASSWORD must be injected through the environment")?;
-    let engine = Arc::new(
-        Engine::recover(
-            storage,
-            &node_id,
-            BootstrapIdentity {
-                username: Some(bootstrap_user),
-                password: Some(bootstrap_password),
-            },
-        )
-        .await
-        .context("recover durable engine")?,
-    );
+    let bootstrap = BootstrapIdentity {
+        username: Some(bootstrap_user),
+        password: Some(bootstrap_password),
+    };
+    let recovery_started = Instant::now();
+    let engine = Arc::new(loop {
+        match Engine::recover(storage.clone(), &node_id, bootstrap.clone()).await {
+            Ok(engine) => break engine,
+            Err(error)
+                if error.sqlstate == "57P03"
+                    && error.retryable
+                    && recovery_started.elapsed() < RECOVERY_LEASE_WAIT_TIMEOUT =>
+            {
+                warn!(%error, "writer lease is still active; retrying recovery");
+                tokio::time::sleep(RECOVERY_LEASE_RETRY_DELAY).await;
+            }
+            Err(error) => return Err(error).context("recover durable engine"),
+        }
+    });
     observability.attach_commit_metrics(engine.commit_metrics());
     let epoch = engine
         .fencing_epoch()
@@ -401,7 +410,12 @@ async fn main() -> Result<()> {
             {
                 continue;
             }
-            if let Err(error) = checkpoint_engine.checkpoint_all().await {
+            checkpoint_health.start_checkpoint();
+            let checkpoint_started = Instant::now();
+            let checkpoint_result = checkpoint_engine.checkpoint_all().await;
+            checkpoint_health
+                .finish_checkpoint(checkpoint_started.elapsed(), checkpoint_result.is_ok());
+            if let Err(error) = checkpoint_result {
                 if error.sqlstate == "57P03" {
                     checkpoint_engine.fence().await;
                     checkpoint_health.set_health(HealthState::Fenced);

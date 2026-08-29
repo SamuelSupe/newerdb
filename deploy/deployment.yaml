@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: newerdbd
-          image: newerdb:local
+          image: ghcr.io/samuelsupe/newerdb:0.2.0
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/newerdb/server.toml"]
           ports:
@@ -65,21 +65,27 @@ spec:
             httpGet:
               path: /readyz
               port: metrics
-            periodSeconds: 5
+            periodSeconds: 2
             timeoutSeconds: 2
-            failureThreshold: 6
+            failureThreshold: 15
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 15
           livenessProbe:
             httpGet:
               path: /livez
               port: metrics
-            initialDelaySeconds: 10
-            periodSeconds: 10
+            periodSeconds: 5
             timeoutSeconds: 2
-            failureThreshold: 6
+            failureThreshold: 3
           resources:
             requests:
-              cpu: "500m"
-              memory: 1Gi
+              cpu: "4"
+              memory: 8Gi
             limits:
               cpu: "4"
               memory: 8Gi

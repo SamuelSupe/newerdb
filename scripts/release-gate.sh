@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# This is a bounded, repeatable local release gate. It deliberately does not
-# run the 1 TiB recovery test or any long-duration soak.
+# This is a bounded, repeatable local release gate. The v0.2 contract excludes
+# the 1 TiB case and keeps long-running OLTP/recovery evidence in separate gates.
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
@@ -15,9 +15,16 @@ run() {
 }
 
 run cargo fmt --all -- --check
-run cargo clippy --workspace --all-targets --all-features -- -D warnings
-run cargo test --workspace --all-targets --all-features
+run cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+run cargo test --locked --workspace --all-targets --all-features
 run cargo build --locked --release -p newerdbd -p newerdb
+run scripts/acceptance/minio-saturation-smoke.sh --syntax-only
+run scripts/acceptance/kubernetes-restart.sh --syntax-only
+run scripts/acceptance/container-functional-smoke.sh --syntax-only
+
+if command -v kubectl >/dev/null 2>&1; then
+  run kubectl apply --dry-run=client -k deploy
+fi
 
 if [[ "${SKIP_DOCKER_BUILD:-0}" != "1" ]]; then
   command -v docker >/dev/null || {
@@ -39,4 +46,4 @@ if [[ "${SKIP_DOCKER_BUILD:-0}" != "1" ]]; then
   }
 fi
 
-echo "release-gate: PASS (bounded local checks only; 1 TiB and long-soak gates not run)"
+echo "release-gate: PASS (bounded local checks only; formal OLTP and Kubernetes recovery run separately; 1 TiB excluded)"

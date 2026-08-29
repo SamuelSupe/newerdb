@@ -37,6 +37,7 @@ RESULTS="${NEWERDB_SATURATION_RESULTS:-}"
 ARTIFACT_DIR="${NEWERDB_SATURATION_ARTIFACT_DIR:-}"
 CARGO_HOME_DIR="${NEWERDB_SATURATION_CARGO_HOME:-}"
 BUILD_TARGET_DIR="${NEWERDB_SATURATION_BUILD_TARGET:-}"
+CA_BUNDLE_PATH="${NEWERDB_ACCEPTANCE_CA_BUNDLE:-}"
 SYNTAX_ONLY=0
 
 usage() {
@@ -128,18 +129,27 @@ MINIO_VOLUME="newerdb-saturation-minio-data-${RUN_ID}"
 NODE_NAME="newerdb-saturation-node-${RUN_ID}"
 BUILD_NAME="newerdb-saturation-build-${RUN_ID}"
 BASELINE_NAME="newerdb-saturation-baseline-${RUN_ID}"
+MC_NAME="newerdb-saturation-mc-${RUN_ID}"
+ADMIN_NAME="newerdb-saturation-admin-${RUN_ID}"
+HOST_CLI_NAME="newerdb-saturation-cli-${RUN_ID}"
 
 SQL_PORT="${NEWERDB_SATURATION_SQL_PORT:-17472}"
 METRICS_PORT="${NEWERDB_SATURATION_METRICS_PORT:-17473}"
 BUCKET="${NEWERDB_SATURATION_BUCKET:-newerdb}"
 ROOT_PREFIX="${NEWERDB_SATURATION_ROOT:-acceptance/minio-saturation-${RUN_ID}}"
 INSTANCE_ID="${NEWERDB_SATURATION_INSTANCE_ID:-minio-saturation-${RUN_ID}}"
+NODE_ID="${NEWERDB_SATURATION_NODE_ID:-node-${RUN_ID}}"
 
 MINIO_USER="${NEWERDB_SATURATION_MINIO_USER:-n$(openssl rand -hex 8)}"
 MINIO_PASSWORD="${NEWERDB_SATURATION_MINIO_PASSWORD:-p$(openssl rand -hex 24)}"
 BOOTSTRAP_USER="${NEWERDB_SATURATION_USER:-ADMIN}"
 BOOTSTRAP_PASSWORD="${NEWERDB_SATURATION_PASSWORD:-p$(openssl rand -hex 24)}"
 CLIENT_READ_TIMEOUT_SECONDS="${NEWERDB_SATURATION_CLIENT_READ_TIMEOUT_SECS:-3600}"
+MAX_COMPETING_CPU_PERCENT="${NEWERDB_SATURATION_MAX_COMPETING_CPU_PERCENT:-100}"
+NODE_CPUS="${NEWERDB_SATURATION_NODE_CPUS:-4}"
+NODE_MEMORY="${NEWERDB_SATURATION_NODE_MEMORY:-8g}"
+FORMAL_MAX_MEDIAN_P95_US="${NEWERDB_SATURATION_MAX_MEDIAN_P95_US:-205440}"
+FORMAL_MIN_MEDIAN_TPS="${NEWERDB_SATURATION_MIN_MEDIAN_TPS:-380.483}"
 
 TABLE_SUFFIX="${RUN_ID//[^a-zA-Z0-9_]/_}"
 TABLE="${NEWERDB_SATURATION_TABLE:-__NEWERDB_SATURATION_${TABLE_SUFFIX}}"
@@ -172,9 +182,14 @@ DAEMON_LOG="$ARTIFACT_DIR/daemon.log"
 BASELINE_LOG="$ARTIFACT_DIR/oltp-baseline.log"
 EXTRA_LOG="$ARTIFACT_DIR/connection-257.log"
 RECONNECT_LOG="$ARTIFACT_DIR/reconnect.log"
-DAEMON_A_LOG="$ARTIFACT_DIR/daemon-a.log"
-TAKEOVER_LOG="$ARTIFACT_DIR/takeover.log"
+PRE_RESTART_DAEMON_LOG="$ARTIFACT_DIR/daemon-before-restart.log"
+PROCESS_RESTART_LOG="$ARTIFACT_DIR/process-restart.log"
 RESOURCE_SAMPLER_ERRORS="$ARTIFACT_DIR/resource-sampler-errors.log"
+ENVIRONMENT_PRESSURE="$ARTIFACT_DIR/environment-pressure.log"
+NODE_STATE="$ARTIFACT_DIR/node-container-state.json"
+MINIO_STATE="$ARTIFACT_DIR/minio-container-state.json"
+BASELINE_STATE="$ARTIFACT_DIR/baseline-container-state.json"
+NODE_RESOURCE_CONFIG="$ARTIFACT_DIR/node-resource-config.json"
 mkdir -p "$BUILD_TARGET" "$ARTIFACT_DIR" "$(dirname "$RESULTS")"
 
 CARGO_HOME_MOUNT=()
@@ -183,6 +198,23 @@ if [[ -n "$CARGO_HOME_DIR" ]]; then
     mkdir -p "$CARGO_HOME_DIR"
     CARGO_HOME_MOUNT=(-v "$CARGO_HOME_DIR:/cargo-home")
     CARGO_HOME_ENV=(-e CARGO_HOME=/cargo-home)
+fi
+
+CA_BUNDLE_MOUNT=()
+CA_BUNDLE_ENV=()
+if [[ -n "$CA_BUNDLE_PATH" ]]; then
+    if [[ "$CA_BUNDLE_PATH" != /* ]]; then
+        CA_BUNDLE_PATH="$REPO_ROOT/$CA_BUNDLE_PATH"
+    fi
+    [[ -r "$CA_BUNDLE_PATH" ]] || {
+        printf 'acceptance CA bundle is not readable: %s\n' "$CA_BUNDLE_PATH" >&2
+        exit 1
+    }
+    CA_BUNDLE_MOUNT=(-v "$CA_BUNDLE_PATH:/etc/ssl/certs/newerdb-host-ca-bundle.crt:ro")
+    CA_BUNDLE_ENV=(
+        -e SSL_CERT_FILE=/etc/ssl/certs/newerdb-host-ca-bundle.crt
+        -e CARGO_HTTP_CAINFO=/etc/ssl/certs/newerdb-host-ca-bundle.crt
+    )
 fi
 
 SAMPLER_PID=""
@@ -209,6 +241,92 @@ sanitize() {
         -e "s/${BOOTSTRAP_PASSWORD}/<redacted>/g"
 }
 
+capture_container_state() {
+    local name="$1"
+    local output="$2"
+    docker inspect -f '{{json .State}}' "$name" >"$output" 2>/dev/null \
+        || printf '{"missing":true}\n' >"$output"
+}
+
+list_competing_containers() {
+    docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}' \
+        | awk -F '\t' \
+            -v node="$NODE_NAME" -v minio="$MINIO_NAME" -v baseline="$BASELINE_NAME" \
+            -v build="$BUILD_NAME" -v mc="$MC_NAME" -v admin="$ADMIN_NAME" \
+            -v cli="$HOST_CLI_NAME" -v max_cpu="$MAX_COMPETING_CPU_PERCENT" '
+            function usage_kib(value, amount) {
+                split(value, parts, " / ")
+                value = parts[1]
+                amount = value + 0
+                if (value ~ /GiB$/) return amount * 1024 * 1024
+                if (value ~ /MiB$/) return amount * 1024
+                if (value ~ /KiB$/) return amount
+                return amount / 1024
+            }
+            function cpu_percent(value) {
+                sub(/%$/, "", value)
+                return value + 0
+            }
+            $1 != node && $1 != minio && $1 != baseline && $1 != build \
+                && $1 != mc && $1 != admin && $1 != cli \
+                && (usage_kib($3) >= 1024 * 1024 || cpu_percent($2) >= max_cpu) {
+                print
+            }
+        '
+}
+
+runtime_memory_limit_bytes() {
+    local docker_limit cgroup_limit
+    docker_limit="$(docker info --format '{{.MemTotal}}')"
+    if [[ -r /sys/fs/cgroup/memory.max ]]; then
+        cgroup_limit="$(< /sys/fs/cgroup/memory.max)"
+        if [[ "$cgroup_limit" =~ ^[0-9]+$ ]] && (( cgroup_limit > 0 && cgroup_limit < docker_limit )); then
+            printf '%s\n' "$cgroup_limit"
+            return
+        fi
+    fi
+    printf '%s\n' "$docker_limit"
+}
+
+runtime_cpu_limit() {
+    local docker_cpus quota period cgroup_cpus
+    docker_cpus="$(docker info --format '{{.NCPU}}')"
+    if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+        read -r quota period < /sys/fs/cgroup/cpu.max
+        if [[ "$quota" =~ ^[0-9]+$ && "$period" =~ ^[0-9]+$ ]] && (( period > 0 )); then
+            cgroup_cpus=$((quota / period))
+            if (( cgroup_cpus > 0 && cgroup_cpus < docker_cpus )); then
+                printf '%s\n' "$cgroup_cpus"
+                return
+            fi
+        fi
+    fi
+    printf '%s\n' "$docker_cpus"
+}
+
+runtime_available_memory_kib() {
+    local probe_container="${1:-}" cgroup_limit cgroup_current
+    if [[ -r /sys/fs/cgroup/memory.max && -r /sys/fs/cgroup/memory.current ]]; then
+        cgroup_limit="$(< /sys/fs/cgroup/memory.max)"
+        cgroup_current="$(< /sys/fs/cgroup/memory.current)"
+        if [[ "$cgroup_limit" =~ ^[0-9]+$ && "$cgroup_current" =~ ^[0-9]+$ ]]; then
+            if (( cgroup_limit > cgroup_current )); then
+                printf '%s\n' "$(((cgroup_limit - cgroup_current) / 1024))"
+            else
+                printf '0\n'
+            fi
+            return
+        fi
+    fi
+    if [[ -n "$probe_container" ]]; then
+        docker exec "$probe_container" \
+            awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo
+    else
+        docker run --rm --read-only "$RUST_IMAGE" \
+            awk '$1 == "MemAvailable:" { print $2; exit }' /proc/meminfo
+    fi
+}
+
 cleanup() {
     local status=$?
     set +e
@@ -218,6 +336,12 @@ cleanup() {
         wait "$SAMPLER_PID" >/dev/null 2>&1 || true
         SAMPLER_PID=""
     fi
+
+    capture_container_state "$NODE_NAME" "$NODE_STATE"
+    capture_container_state "$MINIO_NAME" "$MINIO_STATE"
+    capture_container_state "$BASELINE_NAME" "$BASELINE_STATE"
+    docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
+    docker logs "$NODE_NAME" >"$DAEMON_LOG" 2>&1 || true
 
     if [[ "$status" -ne 0 ]]; then
         report "## Result: FAIL"
@@ -232,6 +356,10 @@ cleanup() {
         report "- Build log: \`$BUILD_LOG\`"
         report "- Daemon log: \`$DAEMON_LOG\`"
         report "- Baseline log: \`$BASELINE_LOG\`"
+        report "- Daemon container state (including OOM and exit status): \`$NODE_STATE\`"
+        report "- Baseline container state: \`$BASELINE_STATE\`"
+        report "- MinIO container state: \`$MINIO_STATE\`"
+        report "- Competing-container evidence: \`$ENVIRONMENT_PRESSURE\`"
         if [[ -s "$ARTIFACT_DIR/oltp-baseline.json" ]]; then
             report ""
             report "### Baseline summary"
@@ -255,15 +383,14 @@ cleanup() {
         fi
     fi
 
-    docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
-    docker logs "$NODE_NAME" >"$DAEMON_LOG" 2>&1 || true
-    docker rm -f "$BASELINE_NAME" "$NODE_NAME" "$MINIO_NAME" >/dev/null 2>&1 || true
+    docker rm -f "$BASELINE_NAME" "$NODE_NAME" "$MINIO_NAME" "$MC_NAME" \
+        "$ADMIN_NAME" "$HOST_CLI_NAME" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     docker volume rm "$MINIO_VOLUME" >/dev/null 2>&1 || true
 
     {
         printf 'containers-after-cleanup\n'
-        docker ps -a --format '{{.Names}}' | rg "^(newerdb-saturation-(minio|node|baseline|build)-${RUN_ID})$" || true
+        docker ps -a --format '{{.Names}}' | rg "^(newerdb-saturation-(minio|node|baseline|build|mc|admin|cli)-${RUN_ID})$" || true
         printf 'networks-after-cleanup\n'
         docker network ls --format '{{.Name}}' | rg "^${NETWORK}$" || true
         printf 'volumes-after-cleanup\n'
@@ -295,11 +422,18 @@ require_commands() {
         [[ "$ROWS" == 10000000 ]] || die "formal gate requires exactly 10,000,000 rows"
         [[ "$ROUNDS" == 3 ]] || die "formal gate requires exactly three rounds"
         [[ "$DURATION_SECS" == 600 ]] || die "formal gate requires exactly 600 seconds per round"
+        [[ "$NODE_CPUS" == "4" ]] || die "formal gate requires exactly 4 NewerDB CPUs"
+        [[ "$NODE_MEMORY" == "8g" ]] || die "formal gate requires exactly 8g NewerDB memory"
+        [[ "$FORMAL_MAX_MEDIAN_P95_US" == "205440" ]] \
+            || die "formal gate requires median p95 at most 205440us"
+        [[ "$FORMAL_MIN_MEDIAN_TPS" == "380.483" ]] \
+            || die "formal gate requires median TPS at least 380.483"
     else
         [[ "$ROUNDS" == 1 ]] || die "smoke gate requires exactly one round"
     fi
 
     local minimum_free_gib docker_memory docker_cpus available_kib required_kib
+    local minimum_available_gib memory_available_kib required_available_kib competing_containers
     if [[ "$PROFILE" == "formal" ]]; then
         minimum_free_gib="${NEWERDB_SATURATION_MIN_FREE_GIB:-100}"
     else
@@ -311,12 +445,27 @@ require_commands() {
     required_kib=$((minimum_free_gib * 1024 * 1024))
     (( available_kib >= required_kib )) \
         || die "preflight requires ${minimum_free_gib} GiB free; only $((available_kib / 1024 / 1024)) GiB is available"
-    docker_memory="$(docker info --format '{{.MemTotal}}')"
-    docker_cpus="$(docker info --format '{{.NCPU}}')"
-    if [[ "$PROFILE" == "formal" ]]; then
+    [[ "$MAX_COMPETING_CPU_PERCENT" =~ ^[0-9]+$ ]] && (( MAX_COMPETING_CPU_PERCENT >= 1 )) \
+        || die "maximum competing CPU percent must be a positive integer"
+    docker_memory="$(runtime_memory_limit_bytes)"
+    docker_cpus="$(runtime_cpu_limit)"
+    if [[ "$PROFILE" == "formal" ]] || (( ROWS >= 10000000 )); then
         (( docker_memory >= 12 * 1024 * 1024 * 1024 )) \
-            || die "formal gate requires at least 12 GiB of OrbStack memory"
-        (( docker_cpus >= 8 )) || die "formal gate requires at least 8 OrbStack CPUs"
+            || die "10M/formal runs require at least 12 GiB of OrbStack memory so the 8 GiB NewerDB limit and MinIO/system overhead are isolated"
+        (( docker_cpus >= 8 )) \
+            || die "10M/formal runs require at least 8 runtime CPUs so the exact 4-CPU NewerDB cgroup does not contend with MinIO and the load generator"
+        minimum_available_gib="${NEWERDB_SATURATION_MIN_AVAILABLE_GIB:-9}"
+        [[ "$minimum_available_gib" =~ ^[0-9]+$ && "$minimum_available_gib" -gt 0 ]] \
+            || die "minimum available GiB must be a positive integer"
+        memory_available_kib="$(runtime_available_memory_kib)"
+        required_available_kib=$((minimum_available_gib * 1024 * 1024))
+        [[ "$memory_available_kib" =~ ^[0-9]+$ ]] \
+            || die "could not read OrbStack MemAvailable"
+        (( memory_available_kib >= required_available_kib )) \
+            || die "10M/formal runs require ${minimum_available_gib} GiB available OrbStack memory; only $((memory_available_kib / 1024 / 1024)) GiB is available"
+        competing_containers="$(list_competing_containers)"
+        [[ -z "$competing_containers" ]] \
+            || die "10M/formal runs require an uncontended OrbStack; a competing container uses at least 1 GiB or ${MAX_COMPETING_CPU_PERCENT}% CPU: $competing_containers"
     fi
     [[ "$CLIENT_READ_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] \
         && (( CLIENT_READ_TIMEOUT_SECONDS >= 1 && CLIENT_READ_TIMEOUT_SECONDS <= 86400 )) \
@@ -325,10 +474,11 @@ require_commands() {
 
 sample_resources() {
     local output="$ARTIFACT_DIR/resource-samples.tsv"
-    printf 'timestamp_epoch\tnode_rss_kib\tminio_rss_kib\tdocker_stats\n' >"$output"
+    printf 'timestamp_epoch\tnode_rss_kib\tminio_rss_kib\tvm_available_kib\tdocker_stats\tqueries_total\tcommits_total\tobject_reads_total\tobject_writes_total\tcache_hits_total\tcache_misses_total\twal_batches_total\tcheckpoint_in_progress\tcheckpoint_success_total\tcheckpoint_failure_total\tcheckpoint_last_duration_seconds\n' >"$output"
     : >"$RESOURCE_SAMPLER_ERRORS"
+    : >"$ENVIRONMENT_PRESSURE"
     while true; do
-        local timestamp node_rss minio_rss stats state
+        local timestamp node_rss minio_rss vm_available stats state metrics_snapshot metrics_values
         state="$(docker inspect -f '{{.State.Running}}' "$NODE_NAME" 2>/dev/null || true)"
         [[ "$state" == "true" ]] || return 0
         timestamp="$(date +%s)"
@@ -338,8 +488,39 @@ sample_resources() {
         minio_rss="$(docker exec "$MINIO_NAME" cat /proc/1/status 2>>"$RESOURCE_SAMPLER_ERRORS" \
             | awk '$1 == "VmRSS:" && $2 ~ /^[0-9]+$/ { print $2; found = 1; exit } END { if (!found) exit 1 }' \
             || true)"
+        vm_available="$(runtime_available_memory_kib "$NODE_NAME" \
+            2>>"$RESOURCE_SAMPLER_ERRORS" || true)"
         stats="$(docker stats --no-stream --format '{{.Name}}={{.CPUPerc}},{{.MemUsage}},{{.MemPerc}}' "$NODE_NAME" "$MINIO_NAME" 2>/dev/null | paste -sd ';' -)"
-        printf '%s\t%s\t%s\t%s\n' "$timestamp" "${node_rss:-0}" "${minio_rss:-0}" "$stats" >>"$output"
+        metrics_snapshot="$(metrics 2>>"$RESOURCE_SAMPLER_ERRORS" || true)"
+        metrics_values="$(printf '%s\n' "$metrics_snapshot" | awk '
+            $1 == "newerdb_queries_total" { queries = $2 }
+            $1 == "newerdb_commits_total" { commits = $2 }
+            $1 == "newerdb_object_operations_total{operation=\"read\"}" { object_reads = $2 }
+            $1 == "newerdb_object_operations_total{operation=\"write\"}" { object_writes = $2 }
+            $1 == "newerdb_block_cache_access_total{result=\"hit\"}" { cache_hits = $2 }
+            $1 == "newerdb_block_cache_access_total{result=\"miss\"}" { cache_misses = $2 }
+            $1 == "newerdb_wal_batches_total" { wal_batches = $2 }
+            $1 == "newerdb_checkpoint_in_progress" { checkpoint_in_progress = $2 }
+            $1 == "newerdb_checkpoints_total{result=\"success\"}" { checkpoint_success = $2 }
+            $1 == "newerdb_checkpoints_total{result=\"failure\"}" { checkpoint_failure = $2 }
+            $1 == "newerdb_checkpoint_last_duration_seconds" { checkpoint_last_duration = $2 }
+            END {
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
+                    queries + 0, commits + 0, object_reads + 0, object_writes + 0,
+                    cache_hits + 0, cache_misses + 0, wal_batches + 0,
+                    checkpoint_in_progress + 0, checkpoint_success + 0,
+                    checkpoint_failure + 0, checkpoint_last_duration + 0
+            }
+        ')"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$timestamp" "${node_rss:-0}" "${minio_rss:-0}" "${vm_available:-0}" "$stats" "$metrics_values" >>"$output"
+        if [[ "$PROFILE" == "formal" ]] || (( ROWS >= 10000000 )); then
+            local competitors
+            competitors="$(list_competing_containers)"
+            if [[ -n "$competitors" ]]; then
+                printf 'timestamp_epoch=%s\n%s\n' "$timestamp" "$competitors" >"$ENVIRONMENT_PRESSURE"
+                return 0
+            fi
+        fi
         sleep 10
     done
 }
@@ -363,7 +544,7 @@ write_config() {
 }
 
 run_mc() {
-    docker run --rm --network "$NETWORK" --read-only \
+    docker run --rm --name "$MC_NAME" --network "$NETWORK" --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=16m \
         --tmpfs /root/.mc:rw,nosuid,nodev,size=4m \
         -e "MC_HOST_local=http://${MINIO_USER}:${MINIO_PASSWORD}@minio:9000" \
@@ -371,7 +552,7 @@ run_mc() {
 }
 
 run_admin() {
-    docker run --rm --network "$NETWORK" --read-only \
+    docker run --rm --name "$ADMIN_NAME" --network "$NETWORK" --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=16m \
         -v "$BUILD_TARGET:/build:ro" \
         -e "AWS_ACCESS_KEY_ID=$MINIO_USER" \
@@ -382,7 +563,7 @@ run_admin() {
 }
 
 run_host_cli() {
-    docker run --rm --network "$NETWORK" --read-only \
+    docker run --rm --name "$HOST_CLI_NAME" --network "$NETWORK" --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=16m \
         -v "$BUILD_TARGET:/build:ro" \
         -e "NEWERDB_USER=$BOOTSTRAP_USER" \
@@ -420,6 +601,7 @@ start_node() {
     local node_id="$1"
     docker run -d --name "$NODE_NAME" --network "$NETWORK" --network-alias newerdb \
         -p "${SQL_PORT}:7432" -p "${METRICS_PORT}:7433" \
+        --cpus "$NODE_CPUS" --memory "$NODE_MEMORY" --memory-swap "$NODE_MEMORY" \
         --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
         --tmpfs /var/lib/newerdb:rw,nosuid,nodev,size=128m \
         -v "$BUILD_TARGET:/build:ro" -v "$CONFIG:/run/newerdb/config.toml:ro" \
@@ -433,6 +615,14 @@ start_node() {
         >"$DAEMON_LOG" 2>&1
     [[ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$NODE_NAME")" == "true" ]] \
         || die "newerdbd container root filesystem is not read-only"
+    docker inspect "$NODE_NAME" \
+        | jq '.[0].HostConfig | {NanoCpus, Memory, MemorySwap, ReadonlyRootfs}' \
+        >"$NODE_RESOURCE_CONFIG"
+    if [[ "$PROFILE" == "formal" ]]; then
+        jq -e '.NanoCpus == 4000000000 and .Memory == 8589934592 and .MemorySwap == 8589934592 and .ReadonlyRootfs == true' \
+            "$NODE_RESOURCE_CONFIG" >/dev/null \
+            || die "formal NewerDB container does not have the exact 4 CPU/8 GiB cgroup contract"
+    fi
     wait_ready
 }
 
@@ -460,12 +650,16 @@ wait_saturated() {
 
 wait_baseline_container() {
     local preparation_budget=1800
-    if [[ "$PROFILE" == "formal" ]]; then
+    if [[ "$PROFILE" == "formal" ]] || (( ROWS >= 10000000 )); then
         preparation_budget=7200
     fi
     local deadline=$((SECONDS + ROUNDS * DURATION_SECS + preparation_budget))
     local consecutive_inspect_errors=0
     while (( SECONDS < deadline )); do
+        if [[ -s "$ENVIRONMENT_PRESSURE" ]]; then
+            docker logs "$BASELINE_NAME" >"$BASELINE_LOG" 2>&1 || true
+            return 123
+        fi
         local state
         state="$(docker inspect -f '{{.State.Status}}' "$BASELINE_NAME" 2>/dev/null || true)"
         case "$state" in
@@ -533,9 +727,9 @@ CURRENT_PHASE="build"
 log "building release newerdbd, newerdb CLI, and OLTP baseline inside OrbStack"
 if ! docker run --rm --name "$BUILD_NAME" \
     -v "$REPO_ROOT:/workspace:ro" -v "$BUILD_TARGET:/build" -w /workspace \
-    "${CARGO_HOME_MOUNT[@]}" \
+    "${CARGO_HOME_MOUNT[@]}" "${CA_BUNDLE_MOUNT[@]}" \
     -e CARGO_TARGET_DIR=/build -e RUSTUP_TOOLCHAIN=1.97.1 \
-    "${CARGO_HOME_ENV[@]}" "$RUST_IMAGE" \
+    "${CARGO_HOME_ENV[@]}" "${CA_BUNDLE_ENV[@]}" "$RUST_IMAGE" \
     sh -c 'cargo build --release --workspace && cargo test --release -p newerdbd --test oltp_baseline --no-run' \
     >"$BUILD_LOG" 2>&1; then
     tail -n 120 "$BUILD_LOG" >&2 || true
@@ -570,7 +764,7 @@ run_admin admin check --backend s3 --root "$ROOT_PREFIX" --bucket "$BUCKET" \
 
 CURRENT_PHASE="daemon-start"
 log "starting read-only newerdbd with max_connections=256"
-start_node "node-a-$RUN_ID"
+start_node "$NODE_ID"
 
 sample_resources &
 SAMPLER_PID=$!
@@ -630,29 +824,26 @@ run_mc du --json "local/$BUCKET/$ROOT_PREFIX" >"$ARTIFACT_DIR/durable-size.json"
 CURRENT_PHASE="reconnect"
 run_reconnect_probe
 
-TAKEOVER_ELAPSED_SECS="not-run"
+PROCESS_RESTART_ELAPSED_SECS="not-run"
 if [[ "$PROFILE" == "formal" ]]; then
-    CURRENT_PHASE="formal-takeover"
-    log "stopping node A and measuring expiry plus fresh-node recovery"
-    docker logs "$NODE_NAME" >"$DAEMON_A_LOG" 2>&1 || true
-    TAKEOVER_STARTED="$SECONDS"
+    CURRENT_PHASE="formal-process-restart"
+    log "stopping newerdbd and measuring same-node-id process recovery"
+    docker logs "$NODE_NAME" >"$PRE_RESTART_DAEMON_LOG" 2>&1 || true
+    PROCESS_RESTART_STARTED="$SECONDS"
     docker rm -f "$NODE_NAME" >/dev/null
-    while (( SECONDS - TAKEOVER_STARTED < 36 )); do
-        sleep 1
-    done
-    start_node "node-b-$RUN_ID"
-    TAKEOVER_ELAPSED_SECS=$((SECONDS - TAKEOVER_STARTED))
-    (( TAKEOVER_ELAPSED_SECS <= 60 )) \
-        || die "fresh-node takeover took ${TAKEOVER_ELAPSED_SECS}s, exceeding 60s"
+    start_node "$NODE_ID"
+    PROCESS_RESTART_ELAPSED_SECS=$((SECONDS - PROCESS_RESTART_STARTED))
+    (( PROCESS_RESTART_ELAPSED_SECS <= 60 )) \
+        || die "same-node-id process recovery took ${PROCESS_RESTART_ELAPSED_SECS}s, exceeding 60s"
     run_host_cli -c "SELECT id, account_id, balance FROM $TABLE WHERE id = 1; UPDATE $TABLE SET balance = balance + 1 WHERE id = 1; SELECT id, account_id, balance FROM $TABLE WHERE id = 1;" \
-        >"$TAKEOVER_LOG" 2>&1 \
-        || die "fresh node did not serve the representative point read/write probe"
+        >"$PROCESS_RESTART_LOG" 2>&1 \
+        || die "restarted process did not serve the representative point read/write probe"
     run_admin admin check --backend s3 --root "$ROOT_PREFIX" --bucket "$BUCKET" \
-        --endpoint http://minio:9000 >"$ARTIFACT_DIR/admin-check-after-takeover.log" 2>&1 \
-        || die "post-takeover durable admin check failed"
+        --endpoint http://minio:9000 >"$ARTIFACT_DIR/admin-check-after-restart.log" 2>&1 \
+        || die "post-restart durable admin check failed"
     run_mc ls --recursive "local/$BUCKET/$ROOT_PREFIX" \
         >"$ARTIFACT_DIR/object-inventory.txt"
-    metrics >"$ARTIFACT_DIR/metrics-after-takeover.prom"
+    metrics >"$ARTIFACT_DIR/metrics-after-restart.prom"
 fi
 
 CURRENT_PHASE="report"
@@ -669,6 +860,13 @@ jq -e 'all(.rounds[]; .errors == 0 and .unrecovered_errors == 0 and .protocol_er
 if [[ "$PROFILE" == "formal" ]]; then
     MEDIAN_TPS="$(jq '[.rounds[].tps] | sort | .[length / 2 | floor]' "$ARTIFACT_DIR/oltp-baseline.json")"
     MEDIAN_P95_US="$(jq '[.rounds[].p95_us] | sort | .[length / 2 | floor]' "$ARTIFACT_DIR/oltp-baseline.json")"
+    jq -e \
+        --argjson min_tps "$FORMAL_MIN_MEDIAN_TPS" \
+        --argjson max_p95 "$FORMAL_MAX_MEDIAN_P95_US" '
+        ([.rounds[].tps] | sort | .[length / 2 | floor]) >= $min_tps
+        and ([.rounds[].p95_us] | sort | .[length / 2 | floor]) <= $max_p95
+    ' "$ARTIFACT_DIR/oltp-baseline.json" >/dev/null \
+        || die "formal absolute gate failed: median TPS must be >=${FORMAL_MIN_MEDIAN_TPS} and median p95 must be <=${FORMAL_MAX_MEDIAN_P95_US}us"
     jq -e '
         def median: sort | .[length / 2 | floor];
         ([.rounds[].tps] | median) as $median_tps
@@ -686,8 +884,11 @@ TOTAL_PROTOCOL_ERRORS="$(jq '[.rounds[].protocol_errors] | add' "$ARTIFACT_DIR/o
 PRELOAD_MS="$(jq '.preload_ms' "$ARTIFACT_DIR/oltp-baseline.json")"
 DURABLE_BYTES="$(jq -s '[.[] | .size // 0] | add' "$ARTIFACT_DIR/durable-size.json")"
 PEAK_NODE_RSS_KIB="$(awk 'NR > 1 && $2 > max { max = $2 } END { print max + 0 }' "$ARTIFACT_DIR/resource-samples.tsv")"
+MIN_VM_AVAILABLE_KIB="$(awk 'NR > 1 && $4 > 0 && (min == 0 || $4 < min) { min = $4 } END { print min + 0 }' "$ARTIFACT_DIR/resource-samples.tsv")"
 (( PEAK_NODE_RSS_KIB > 0 )) \
     || die "resource sampler did not capture a valid daemon RSS sample"
+(( MIN_VM_AVAILABLE_KIB > 0 )) \
+    || die "resource sampler did not capture valid OrbStack available-memory samples"
 
 STATS_SUMMARY="$(cat "$ARTIFACT_DIR/docker-stats-saturated.tsv")"
 {
@@ -710,9 +911,10 @@ STATS_SUMMARY="$(cat "$ARTIFACT_DIR/docker-stats-saturated.tsv")"
     printf '%s\n' '- Error classification: `conflict_retries='"$TOTAL_CONFLICT_RETRIES"'`, `unrecovered_errors='"$TOTAL_UNRECOVERED_ERRORS"'`, `protocol_errors='"$TOTAL_PROTOCOL_ERRORS"'`.'
     printf '%s\n' "- Durable bytes under the unique MinIO prefix after the workload: \`$DURABLE_BYTES\`."
     printf '%s\n' "- Peak daemon RSS from kernel \`VmRSS\` samples every 10 seconds: \`${PEAK_NODE_RSS_KIB} KiB\`."
+    printf '%s\n' "- Minimum OrbStack \`MemAvailable\` during the sampled run: \`${MIN_VM_AVAILABLE_KIB} KiB\`."
     if [[ "$PROFILE" == "formal" ]]; then
-        printf '%s\n' "- Node-A stop through lease expiry and fresh-node readiness: \`${TAKEOVER_ELAPSED_SECS}s\`; representative point read/write passed."
-        printf '%s\n' "- Stability reference: three-round median TPS \`${MEDIAN_TPS}\` and median p95 \`${MEDIAN_P95_US}us\`; every round stayed within the directional 15% guard."
+        printf '%s\n' "- Same-node-id process stop through readiness: \`${PROCESS_RESTART_ELAPSED_SECS}s\`; representative point read/write passed."
+        printf '%s\n' "- Absolute gate: median TPS \`${MEDIAN_TPS}\` (required \`>=${FORMAL_MIN_MEDIAN_TPS}\`) and median p95 \`${MEDIAN_P95_US}us\` (required \`<=${FORMAL_MAX_MEDIAN_P95_US}us\`); every round stayed within the adverse 15% guard."
     fi
     printf '\n### OLTP result\n\n'
     printf '| rows | connections | active | round | duration | operations | errors | TPS | p50 | p95 | p99 | read p50 | read p95 | read p99 | update p50 | update p95 | update p99 |\n'
@@ -736,24 +938,29 @@ STATS_SUMMARY="$(cat "$ARTIFACT_DIR/docker-stats-saturated.tsv")"
     printf '%s\n' "- Saturation metrics: \`$ARTIFACT_DIR/metrics-saturated.prom\`"
     printf '%s\n' "- Release metrics: \`$ARTIFACT_DIR/metrics-released.prom\`"
     printf '%s\n' "- CPU/memory sample: \`$ARTIFACT_DIR/docker-stats-saturated.tsv\`"
+    printf '%s\n' "- NewerDB cgroup contract: \`$NODE_RESOURCE_CONFIG\`"
     printf '%s\n' "- Continuous resource samples: \`$ARTIFACT_DIR/resource-samples.tsv\`"
     printf '%s\n' "- Resource-sampler diagnostics: \`$RESOURCE_SAMPLER_ERRORS\`"
+    printf '%s\n' "- Competing-container evidence: \`$ENVIRONMENT_PRESSURE\`"
+    printf '%s\n' "- Daemon container state: \`$NODE_STATE\`"
+    printf '%s\n' "- Baseline container state: \`$BASELINE_STATE\`"
+    printf '%s\n' "- MinIO container state: \`$MINIO_STATE\`"
     printf '%s\n' "- Durable-size evidence: \`$ARTIFACT_DIR/durable-size.json\`"
     printf '%s\n' "- 257th connection diagnostic: \`$EXTRA_LOG\`"
     printf '%s\n' "- Post-release reconnect diagnostic: \`$RECONNECT_LOG\`"
     if [[ "$PROFILE" == "formal" ]]; then
-        printf '%s\n' "- Node-A daemon log: \`$DAEMON_A_LOG\`"
-        printf '%s\n' "- Fresh-node takeover probe: \`$TAKEOVER_LOG\`"
-        printf '%s\n' "- Post-takeover admin check: \`$ARTIFACT_DIR/admin-check-after-takeover.log\`"
+        printf '%s\n' "- Pre-restart daemon log: \`$PRE_RESTART_DAEMON_LOG\`"
+        printf '%s\n' "- Same-node-id process restart probe: \`$PROCESS_RESTART_LOG\`"
+        printf '%s\n' "- Post-restart admin check: \`$ARTIFACT_DIR/admin-check-after-restart.log\`"
         printf '%s\n' "- Durable object inventory: \`$ARTIFACT_DIR/object-inventory.txt\`"
-        printf '%s\n' "- Post-takeover metrics: \`$ARTIFACT_DIR/metrics-after-takeover.prom\`"
+        printf '%s\n' "- Post-restart metrics: \`$ARTIFACT_DIR/metrics-after-restart.prom\`"
     fi
     printf '%s\n' "- Cleanup check: \`$ARTIFACT_DIR/cleanup-check.txt\`"
     printf '\n### Scope boundary\n\n'
     if [[ "$PROFILE" == "formal" ]]; then
-        printf '%s\n' 'This result closes only the configured 10,000,000-row × 256-connection × 64-active × 3-round × 600-second gate and its within-run 15% stability guard. It is not the 1 TiB/60-second takeover gate and is not a customer latency SLO.'
+        printf '%s\n' 'This result closes only the configured 10,000,000-row × 256-connection × 64-active × 3-round × 600-second arm64 point-read/write gate under the 4 CPU/8 GiB NewerDB cgroup and its absolute/stability thresholds. The intentionally excluded 1 TiB case is not a v0.2 blocker. Kubernetes same-Pod restart evidence is a separate required gate.'
     else
-        printf '%s\n' "This is a short ${ROWS}-row × 256-connection × 64-active × one-round smoke only. It is not the requested 10,000,000-row × 256-connection × 64-active × 3-round × 600-second performance gate, nor a 1 TiB or three-round regression result."
+        printf '%s\n' "This is a short ${ROWS}-row × 256-connection × 64-active × one-round smoke only. It is not the requested 10,000,000-row × 256-connection × 64-active × 3-round × 600-second performance gate. The intentionally excluded 1 TiB case is not part of v0.2."
     fi
     printf '%s\n' 'MinIO credentials, bootstrap password, and per-run object-store prefix credentials were generated/injected ephemerally and are not recorded here. The MinIO volume, network, daemon, and client containers are removed by the trap; the raw benchmark artifacts remain under the target path above for inspection.'
 } >"$RESULTS"

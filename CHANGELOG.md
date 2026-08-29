@@ -4,6 +4,54 @@ All notable changes to NewerDB are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-08-29
+
+`0.2.0` is published as a GitHub prerelease. It is a runnable engineering
+preview, not a production-readiness or customer-SLO claim. Arm64 and amd64
+functional checks pass, while the formal 4C8G latency/stability gate and
+same-Pod Kubernetes recovery gate remain unaccepted.
+
+### Scope
+
+- Single-active NewerDB with MinIO as the formal durable backend.
+- An arm64 point read/write workload over one 10M-row table.
+- Formal load shape: 256 connections, 64 active workers, and three 600-second
+  rounds, with NewerDB constrained to exactly `4 CPU` and `8 GiB` in Docker or
+  an equivalent cgroup. Required thresholds are median p95 `<=205.44 ms`,
+  median TPS `>=380.483`, round-to-round variation `<=15%`, zero unrecovered
+  errors, and zero protocol errors; connection 257 must be rejected, followed
+  by successful reconnect and cleanup.
+- A Kubernetes deployment/recovery shape with a `Guaranteed` Pod whose
+  requests and limits are equal at `4 CPU` and `8 GiB`.
+- Kubernetes recovery evidence after PID 1 `SIGKILL`: kubelet restarts the
+  NewerDB container in the same Pod, and SQL read/write plus a MinIO-backed
+  durable marker recover within 60 seconds.
+- Functional artifacts for arm64 and amd64 are recorded as functional-only
+  evidence; performance evidence is arm64-only.
+
+### Release evidence and limitations
+
+- Formal 10M/256/64/3x600 executions completed. Throughput passed in the
+  strongest runs, but median p95 remained above `205.44 ms`; one candidate
+  also failed the 15% stability guard. Release admission is not accepted.
+- The Kubernetes Guaranteed 4C8G shape is configured, but the recorded PID 1
+  injection did not restart the container, so the <=60s same-Pod recovery gate
+  remains unproven.
+- Immutable arm64/amd64 archives, checksums, and the versioned multi-architecture
+  image are produced by the `v0.2.0` tag workflow. The prerelease does not push
+  a `latest` container tag.
+- The `1 TiB` scenario is explicitly excluded and is not a blocker.
+
+### Excluded
+
+- TPC-C and general transaction workloads.
+- AWS S3 and unqualified S3-compatible-provider claims; formal storage
+  evidence is MinIO-only.
+- Pod deletion, node failure, multi-node HA, and automatic leader election.
+- Local persistence and amd64 performance validation.
+
 ## [0.1.0] - 2026-08-25
 
 `0.1.0` is the first published preview. It is runnable, but it is not a
@@ -53,4 +101,5 @@ production-readiness or customer-SLO claim.
   `RANGE`/other unexpanded window frames, and random-access state above the
   64 MiB execution boundary.
 
+[0.2.0]: https://github.com/SamuelSupe/newerdb/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SamuelSupe/newerdb/releases/tag/v0.1.0

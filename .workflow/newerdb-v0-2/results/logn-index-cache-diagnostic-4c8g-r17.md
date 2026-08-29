@@ -1,0 +1,96 @@
+# OrbStack MinIO O(log n) index-cache diagnostic
+
+## Result
+
+Execution: `PASS`. A real read-only NewerDB process backed by disposable OrbStack MinIO completed the exact 10,000,000-row preload, one 120-second workload round, 256-session saturation, 257th-connection rejection, release/reconnect, and cleanup. The runner exited `0`; workload `errors`, `unrecovered_errors`, and `protocol_errors` were all zero.
+
+Diagnostic gate: `NOT_ACCEPTED / PERFORMANCE_FAILED`. TPS was below the diagnostic threshold and overall p95 was above it. This is a product performance result, not an environment/setup failure. No formal run or rerun was started.
+
+- Finished: 2026-08-28T07:45:55Z
+- Run ID: `v020-logn-index-cache-diagnostic-4c8g-r17-20260828`
+- Environment: isolated arm64 Ubuntu 24.04 OrbStack VM `newerdb-v020-perf8`; top cgroup `8 CPU / 14 GiB`.
+- Launch wrapper: Mac `caffeinate -dimsu` around `orb -m newerdb-v020-perf8`.
+- NewerDB contract: exact `4 CPU / 8 GiB`, `NanoCpus=4000000000`, `Memory=8589934592`, `MemorySwap=8589934592`, read-only root filesystem.
+- Code path: `512 KiB SST + level-sorted binary point lookup + tiered L0 promotion (max32/full reset L1) + shared 2 GiB row/physical-index SST LRU with BTreeSet O(log n) access-order maintenance + uncached compaction index reads + Manifest envelope zstd + parallel lease-ETag/WAL commit path + 2ms group commit delay`.
+- Acceptance CA bundle: mounted read-only for the build and used by Cargo/TLS configuration.
+- Workload: `10000000` rows, `256` connections, `64` active workers, `1` round, `120s`, batch size `1000`.
+- Preload: `10000000` rows in `1357223ms`.
+- Connection checks: `256` authenticated sessions held; the 257th authenticated protocol connection was rejected; a fresh authenticated connection succeeded after release.
+- Restart checks: `NOT COVERED`; this nonformal diagnostic path does not invoke the formal same-node restart/readiness sequence.
+
+### Preflight and image evidence
+
+- Top cgroup CPU: `cpu.max=800000 100000` (8 CPUs).
+- Top cgroup memory: `memory.max=15032385536` (14 GiB); preflight `memory.current=505704448` bytes.
+- Docker was clean before launch: no containers, no volumes, and only default `bridge`, `host`, and `none` networks.
+- Fixed arm64 image digests were present: Rust `sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97`, MinIO client `sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727`, MinIO server `sha256:d249d1fb6966de4d8ad26c04754b545205ff15a62e4fd19ebd0f26fa5baacbc0`.
+- The CA bundle and isolated Cargo/build caches were present; the r17 report and artifact paths did not exist before launch.
+
+### OLTP result
+
+| rows | connections | active | round | duration | operations | errors | TPS | p50 | p95 | p99 | read p50 | read p95 | read p99 | update p50 | update p95 | update p99 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10000000 | 256 | 64 | 1 | 120s | 4343 | 0 | 36.166457 | 1652681us | 4325718us | 4410024us | 1014699us | 2776155us | 3500759us | 2617035us | 4368571us | 4725488us |
+
+### Diagnostic gate inputs
+
+- TPS: `36.166457 < 380.483` — `FAIL`.
+- Overall p95: `4325718us > 205440us` — `FAIL`.
+- Errors: `0`; unrecovered errors: `0`; protocol errors: `0` — `PASS`.
+- Round variation: not applicable to a one-round diagnostic.
+
+### Durable/object-store and transaction counters
+
+| round | query errors | commits | WAL batches | WAL transactions | tx/WAL batch | group batches | group max transactions | object reads | object writes | object deletes | object operations/commit |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 2158 | 176 | 1972 | 11.204545 | 152 | 60 | 2725 | 836 | 0 | 1.650139 |
+
+### Cache and object deltas
+
+| counter | before | after | delta |
+|---|---:|---:|---:|
+| shared row/index block-cache hits | 18394 | 24504 | +6110 |
+| shared row/index block-cache misses | 273 | 2214 | +1941 |
+| object reads | 14953 | 17678 | +2725 |
+| object writes | 27460 | 28296 | +836 |
+| object deletes | 1 | 1 | +0 |
+| object bytes read | 325415863 | 410007947 | +84592084 |
+| object bytes written | 401341133 | 445364681 | +44023548 |
+
+### Comparison with r16, r15, and r14
+
+The following are one-round diagnostic observations. They are not formal admission results and do not establish causality for the observed differences.
+
+| run | TPS | overall p95 | operations | cache hits delta / misses delta | object reads / writes delta | object bytes read / written delta | durable bytes / objects | peak node RSS | min available |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| r14, 2 GiB cache | 434.800 | 138202us | 52221 | +99886 / +2626 | 4438 / 5451 | 145478659 / 95714485 | 706199156 / 16839 | 3057808 KiB | 10666168 KiB |
+| r15, Manifest zstd | 358.729 | 290874us | 43076 | +81717 / +2678 | 4348 / 4116 | 94450736 / 40307979 | 446426645 / 19593 | 3528128 KiB | 10315520 KiB |
+| r16, shared row/index cache | 217.512 | 1428099us | 26121 | +48425 / +2675 | 3750 / 3219 | 100495559 / 46021944 | 439400611 / 19114 | 3705548 KiB | 10081508 KiB |
+| r17, BTreeSet access order | 36.166 | 4325718us | 4343 | +6110 / +1941 | 2725 / 836 | 84592084 / 44023548 | 439162349 / 17946 | 3574612 KiB | 10209672 KiB |
+
+### CPU, memory, isolation, and cleanup
+
+- Continuous resource samples: `106`; peak daemon RSS was `3574612 KiB`, peak MinIO RSS was `458116 KiB`, and minimum sampled top-cgroup available memory was `10209672 KiB`.
+- All captured container states had `OOMKilled=false`; the baseline exited `0`; `resource-sampler-errors.log` and `environment-pressure.log` were empty.
+- Daemon logs contain two transient MinIO connection-reset retries during object-store startup and the expected connection-limit warning; no panic or fatal error was recorded.
+- Saturation/release gauges: `newerdb_active_connections` was `256` while held and `0` after release. The 257th connection diagnostic returned a non-zero result as expected; the reconnect diagnostic returned `1`.
+- Cleanup passed: no run containers, custom network, or custom volume remained; the post-run Docker network list contained only default `bridge`, `host`, and `none`.
+
+### Diagnostic disposition
+
+`NOT_ACCEPTED / PERFORMANCE_FAILED`: execution, functional checks, isolation, and cleanup passed, but the single diagnostic round missed both TPS and p95 thresholds. This run does not authorize formal admission.
+
+### Raw evidence
+
+- Build log: `target/v020-logn-index-cache-diagnostic-4c8g-r17/build.log`
+- Baseline log/result: `target/v020-logn-index-cache-diagnostic-4c8g-r17/oltp-baseline.log`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/oltp-baseline.json`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/oltp-baseline.tsv`
+- Per-round metrics: `target/v020-logn-index-cache-diagnostic-4c8g-r17/metrics-round-1-before.prom`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/metrics-round-1-after.prom`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/metrics-saturated.prom`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/metrics-released.prom`
+- Connection/release evidence: `target/v020-logn-index-cache-diagnostic-4c8g-r17/connection-257.log`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/reconnect.log`
+- Resource/isolation evidence: `target/v020-logn-index-cache-diagnostic-4c8g-r17/resource-samples.tsv`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/docker-stats-saturated.tsv`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/node-resource-config.json`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/resource-sampler-errors.log`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/environment-pressure.log`
+- Container state: `target/v020-logn-index-cache-diagnostic-4c8g-r17/node-container-state.json`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/baseline-container-state.json`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/minio-container-state.json`
+- Durable/cleanup evidence: `target/v020-logn-index-cache-diagnostic-4c8g-r17/durable-size.json`, `target/v020-logn-index-cache-diagnostic-4c8g-r17/cleanup-check.txt`
+- Comparison reports: `.workflow/newerdb-v0-2/results/index-cache-diagnostic-4c8g-r16.md`, `.workflow/newerdb-v0-2/results/manifest-zstd-diagnostic-4c8g-r15.md`, `.workflow/newerdb-v0-2/results/sst-512k-tiered-cache2g-diagnostic-4c8g-r14.md`
+
+### Scope boundary
+
+This result covers only the configured arm64 `10000000`-row × `256`-connection × `64`-active × one-round × `120s` diagnostic under the exact `4 CPU / 8 GiB` NewerDB cgroup. It is not the `3 × 600s` formal gate; same-node restart/readiness is not covered by this nonformal path. The intentionally excluded 1 TiB case is not part of v0.2. Credentials were injected ephemerally and are not recorded here.

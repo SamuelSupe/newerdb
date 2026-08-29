@@ -205,17 +205,11 @@ impl LeaseStore {
 
     /// Renew a held lease and retain its fencing epoch.
     pub async fn renew(&self, token: &LeaseToken, now_ms: i64) -> Result<LeaseToken, StorageError> {
-        let current = self.load().await?;
-        if current.etag.as_deref() != Some(token.etag.as_str())
-            || current.value.holder_id != token.record.holder_id
-            || current.value.fencing_epoch != token.record.fencing_epoch
-        {
-            return Err(StorageError::Fenced);
-        }
         if !token.is_valid_at(now_ms) {
             return Err(StorageError::LeaseExpired);
         }
-        self.renew_inner(current.value, current.etag, now_ms).await
+        self.renew_inner(token.record.clone(), Some(token.etag.clone()), now_ms)
+            .await
     }
 
     /// Renew using the local wall clock.

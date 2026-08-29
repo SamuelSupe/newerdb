@@ -3210,9 +3210,10 @@ fn checkpoint_tables(
     let mut full_rows = if runtime_full_table_ids.is_empty() {
         HashMap::new()
     } else {
-        runtime.checkpoint_rows()
+        runtime.checkpoint_rows_for(runtime_full_table_ids)
     };
-    let mut changes = runtime.checkpoint_changes_after(base_sequence);
+    let mut changes =
+        runtime.checkpoint_changes_after_excluding(base_sequence, runtime_full_table_ids);
     database
         .schemas
         .values()

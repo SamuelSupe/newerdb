@@ -2,7 +2,7 @@
   "title": "H-014 NewerDB tail-latency optimization",
   "slug": "newerdb-tail-latency-h014",
   "workflow": "newerdb-tail-latency-h014",
-  "status": "in_progress",
+  "status": "blocked",
   "approval": "not_required",
   "goal": "Reduce formal OLTP median p95 latency without more than a 5% median TPS regression, while preserving zero unrecovered/protocol errors and the 256-connection boundary.",
   "baseline": {
@@ -24,9 +24,38 @@
     "formal_run_authorized_only_after_pass": true
   },
   "formal_gate": {
-    "status": "not_accepted",
-    "result": "results/formal-r2.md",
+    "status": "blocked",
+    "result": "results/formal-r4.md",
+    "latest_attempt": "formal-r4",
+    "latest_attempt_status": "not_accepted",
+    "environment_contaminated": true,
+    "environment_block_reason": "Unrelated graphdb containers overlapped the r3/r4 node OOM windows; no clean formal resource window was available.",
+    "product_capacity_verdict": false,
+    "r5_status": "not_started",
+    "r5_result": "not_created",
+    "sentinel_preflight": "passed_cpu_or_memory_competitor_name_and_cleanup_verified",
+    "sentinel_threshold_memory_gib": 1,
+    "sentinel_threshold_cpu_percent": 100,
+    "sentinel_validation": {
+      "status": "passed_expected_preflight_rejection",
+      "syntax_only": "passed_orbstack",
+      "run_id": "h014-sentinel-cpu-memory-20260826b",
+      "exit_code": 1,
+      "failure_phase": "initialization",
+      "build_started": false,
+      "newerdb_resources_created": false,
+      "cleanup": "no_containers_networks_volumes",
+      "error_named_graphdb_and_high_cpu_low_memory_competitors": true
+    },
     "failure_phase": "baseline-workload",
+    "failure_rows": 6234000,
+    "node_exit_code": 137,
+    "node_oom_killed": true,
+    "baseline_exit_code": 101,
+    "baseline_oom_killed": false,
+    "formal_rounds_completed": 0,
+    "takeover_reached": false,
+    "reconnect_reached": false,
     "min_median_p95_reduction_percent": 20,
     "max_median_p95_ms": 205.44,
     "max_median_tps_regression_percent": 5,
@@ -41,14 +70,19 @@
     "query hot path"
   ],
   "packets": {
-    "WP-001": "in_progress"
+    "WP-001": "blocked"
   },
   "verification": {
     "short_qualification": "pass",
     "short_qualification_evidence": "results/short-qualification-r3.md",
-    "formal_long_test": "not_accepted",
-    "formal_evidence": "results/formal-r2.md",
+    "formal_long_test": "blocked",
+    "formal_evidence": "results/formal-r4.md",
     "optimization_claim": false,
-    "orbstack_unified_run": "formal-r2_attempted_not_accepted"
+    "orbstack_unified_run": "formal-r3_r4_attempts_environment_contaminated_blocked",
+    "checkpoint_selective_clone": "passed",
+    "engine_tests": "passed_orbstack",
+    "competition_sentinel_preflight": "passed_cpu_or_memory_competitor_name_and_no_resource_leak",
+    "formal_r5": "not_started_no_file",
+    "one_tib_scenario": "not_run_user_excluded"
   }
 }

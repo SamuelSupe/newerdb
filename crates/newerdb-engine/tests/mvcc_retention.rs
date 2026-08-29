@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+
 use newerdb_engine::{DatabaseRuntime, IsolationLevel, Key, Mutation, Transaction, Value};
 use uuid::Uuid;
 
 const TABLE_ID: Uuid = Uuid::from_u128(0xfeed);
+const OTHER_TABLE_ID: Uuid = Uuid::from_u128(0xbeef);
 
 fn key(value: u64) -> Key {
     Key(value.to_be_bytes().to_vec())
@@ -10,6 +13,14 @@ fn key(value: u64) -> Key {
 fn put(key_value: u64, value: i64) -> Mutation {
     Mutation::Put {
         table_id: TABLE_ID,
+        key: key(key_value),
+        row: vec![Value::BigInt(value)],
+    }
+}
+
+fn put_for(table_id: Uuid, key_value: u64, value: i64) -> Mutation {
+    Mutation::Put {
+        table_id,
         key: key(key_value),
         row: vec![Value::BigInt(value)],
     }
@@ -224,6 +235,50 @@ fn pruned_checkpoint_tombstone_survives_lazy_checkpoint_restore() {
     assert_eq!(restored.get_latest(TABLE_ID, &key(1)), None);
     restored.prune_inactive_versions();
     assert_eq!(restored.get_latest(TABLE_ID, &key(1)), None);
+}
+
+#[test]
+fn targeted_checkpoint_export_separates_full_rows_from_incremental_changes() {
+    let mut runtime = DatabaseRuntime::default();
+    runtime
+        .apply(
+            1,
+            &[put_for(TABLE_ID, 1, 10), put_for(OTHER_TABLE_ID, 1, 20)],
+        )
+        .expect("baseline rows should apply");
+    runtime
+        .apply(
+            2,
+            &[put_for(TABLE_ID, 2, 11), put_for(OTHER_TABLE_ID, 2, 21)],
+        )
+        .expect("post-baseline rows should apply");
+
+    let full_table_ids = HashSet::from([TABLE_ID]);
+    let full_rows = runtime.checkpoint_rows_for(&full_table_ids);
+    assert_eq!(full_rows.len(), 1);
+    assert_eq!(
+        full_rows
+            .get(&TABLE_ID)
+            .expect("target table should be fully cloned")
+            .len(),
+        2
+    );
+    assert!(
+        !full_rows.contains_key(&OTHER_TABLE_ID),
+        "non-target tables must not be copied into a runtime full clone"
+    );
+
+    let changes = runtime.checkpoint_changes_after_excluding(1, &full_table_ids);
+    assert!(
+        !changes.contains_key(&TABLE_ID),
+        "a runtime full table must not also be emitted as incremental changes"
+    );
+    assert_eq!(
+        changes
+            .get(&OTHER_TABLE_ID)
+            .expect("non-target changes should remain incremental"),
+        &vec![(key(2), Some(vec![Value::BigInt(21)]))]
+    );
 }
 
 #[test]

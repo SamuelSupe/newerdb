@@ -51,9 +51,9 @@ tar -C "$stage_root" -czf "dist/${package_name}.tar.gz" "$package_name"
 (
   cd dist
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum ./*.tar.gz | sed 's#  \./#  #' > SHA256SUMS.tmp
+    sha256sum ./"newerdb-${release_version}-"*.tar.gz | sed 's#  \./#  #' > SHA256SUMS.tmp
   else
-    shasum -a 256 ./*.tar.gz | sed 's#  \./#  #' > SHA256SUMS.tmp
+    shasum -a 256 ./"newerdb-${release_version}-"*.tar.gz | sed 's#  \./#  #' > SHA256SUMS.tmp
   fi
   mv SHA256SUMS.tmp SHA256SUMS
 )

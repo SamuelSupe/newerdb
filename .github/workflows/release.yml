@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_IMAGE: ghcr.io/samuelsupe/newerdb
+
+jobs:
+  verify:
+    name: Verify release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace version
+        id: version
+        shell: bash
+        run: |
+          version=$(awk '
+            /^\[workspace.package\]$/ { in_package = 1; next }
+            /^\[/ && in_package { exit }
+            in_package && /^version = / {
+              gsub(/^version = "/, "")
+              gsub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          test "${GITHUB_REF_NAME}" = "v${version}"
+          echo "version=${version}" >>"${GITHUB_OUTPUT}"
+
+  artifacts:
+    name: ${{ matrix.target }} artifacts
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux/amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux/arm64
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Run functional tests
+        run: cargo test --locked --workspace --all-targets --all-features
+
+      - name: Build native release binaries
+        run: cargo build --locked --release --target "${{ matrix.target }}" -p newerdbd -p newerdb
+
+      - name: Verify native binaries
+        run: |
+          "target/${{ matrix.target }}/release/newerdb" --version
+          "target/${{ matrix.target }}/release/newerdbd" --version
+
+      - name: Build and functionally smoke the release image
+        shell: bash
+        run: |
+          image="newerdb:release-${{ matrix.target }}"
+          docker build \
+            --build-arg "VERSION=${{ needs.verify.outputs.version }}" \
+            --build-arg "REVISION=${{ github.sha }}" \
+            --tag "${image}" \
+            .
+          scripts/acceptance/container-functional-smoke.sh \
+            --image "${image}" \
+            --platform "${{ matrix.platform }}" \
+            --run-id "release-${{ github.run_id }}-${{ strategy.job-index }}"
+
+      - name: Package release archive
+        run: scripts/package-release.sh "${{ matrix.target }}" "target/${{ matrix.target }}/release"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/newerdb-${{ needs.verify.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  container:
+    name: Multi-architecture GHCR image
+    needs: [verify, artifacts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish arm64/amd64 image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ needs.verify.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: |
+            ${{ env.RELEASE_IMAGE }}:${{ needs.verify.outputs.version }}
+
+  publish:
+    name: GitHub Release
+    needs: [verify, artifacts, container]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums and image digest manifest
+        shell: bash
+        run: |
+          cd dist
+          sha256sum ./*.tar.gz | sed 's#  \./#  #' >SHA256SUMS
+          printf '%s  %s:%s\n' \
+            '${{ needs.container.outputs.digest }}' \
+            '${{ env.RELEASE_IMAGE }}' \
+            '${{ needs.verify.outputs.version }}' \
+            >IMAGE-DIGESTS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.tar.gz dist/SHA256SUMS dist/IMAGE-DIGESTS.txt \
+            --verify-tag \
+            --prerelease \
+            --title "NewerDB ${GITHUB_REF_NAME}" \
+            --notes-file "docs/releases/${GITHUB_REF_NAME}.md"

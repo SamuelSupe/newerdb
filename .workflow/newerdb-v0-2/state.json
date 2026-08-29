@@ -1,0 +1,146 @@
+{
+  "title": "NewerDB v0.2.0 scoped release workflow",
+  "slug": "newerdb-v0-2",
+  "workflow": "newerdb-v0-2",
+  "status": "publishing_prerelease",
+  "approval": {
+    "infrastructure_resize_approval": "not_required_after_4cpu_8gib_contract",
+    "publication": "user_authorized_v0.2.0_prerelease_2026-08-29"
+  },
+  "goal": "Deliver a runnable arm64 single-active NewerDB v0.2.0 with MinIO-backed 10M-row point read/write evidence, same-Pod restart recovery, and dual-architecture functional artifacts.",
+  "contract": {
+    "performance_architecture": "arm64_only",
+    "formal_resource": {
+      "environment": "arm64_docker_or_equivalent_cgroup",
+      "newerdb_cpu": "4",
+      "newerdb_memory": "8Gi",
+      "scope": "formal_performance_only"
+    },
+    "kubernetes_resource": {
+      "pod_qos": "Guaranteed",
+      "newerdb_pod_cpu": "4",
+      "newerdb_pod_memory": "8Gi",
+      "scope": "deployment_and_same_pod_pid1_sigkill_recovery"
+    },
+    "topology": "single_active_newerdb_with_minio",
+    "dataset": "10M_rows_single_table",
+    "workload": "point_read_write",
+    "formal_gate": {
+      "connections": 256,
+      "active_workers": 64,
+      "rounds": 3,
+      "seconds_per_round": 600,
+      "max_median_p95_ms": 205.44,
+      "min_median_tps": 380.483,
+      "max_round_variation_percent": 15,
+      "max_unrecovered_errors": 0,
+      "max_protocol_errors": 0,
+      "connection_257": "rejected",
+      "reconnect": "required",
+      "cleanup": "required"
+    },
+    "kubernetes_recovery": {
+      "fault": "PID1_SIGKILL",
+      "restart_scope": "same_pod_container_by_kubelet",
+      "max_sql_recovery_seconds": 60,
+      "data_validation": "before_and_after_restart"
+    },
+    "functional_architectures": [
+      "arm64",
+      "amd64"
+    ]
+  },
+  "h014_integration": {
+    "source_workflow": ".workflow/newerdb-tail-latency-h014",
+    "status": "blocked_formal_gate",
+    "checkpoint_selective_clone": "passed_focused_and_engine_checks_in_orbstack",
+    "formal_r3_r4": "environment_contaminated_not_accepted",
+    "formal_r5": "not_started",
+    "optimization_claim": false,
+    "capacity_claim": false,
+    "competition_sentinel": ">=1GiB_memory_or_>=100_percent_cpu"
+  },
+  "infrastructure": {
+    "orbstack_total_memory": "15.66GiB",
+    "requested_newerdb_pod_memory": "8Gi",
+    "kubernetes_resource_scope": "deployment_and_same_pod_pid1_sigkill_recovery",
+    "formal_resource_scope": "arm64_docker_or_equivalent_cgroup_exact_4cpu_8gib",
+    "scheduling": "available_for_4cpu_8gib_attempt_at_current_size",
+    "infrastructure_resize_approval": "not_required",
+    "classification": "ready_for_requalification"
+  },
+  "gates": {
+    "implementation": "passed_workspace_validation",
+    "kubernetes_contract": "configured_guaranteed_4cpu_8gib",
+    "arm64_formal_oltp": "not_accepted_performance_failed",
+    "same_pod_sigkill_recovery": "not_accepted_injection_failed",
+    "arm64_functional": "passed",
+    "amd64_functional": "passed",
+    "release_artifacts": "pending_v0.2.0_tag_workflow",
+    "publication": "authorized_prerelease_with_unmet_gates_disclosed"
+  },
+  "packets": {
+    "WP-001-implementation": "completed",
+    "WP-002-kubernetes": "partial_recovery_unaccepted",
+    "WP-003-release": "publishing_prerelease",
+    "WP-004-verification": "partial_formal_and_recovery_unaccepted"
+  },
+  "verification": {
+    "documentation_static_checks": "passed_jq_empty_and_git_diff_check",
+    "runtime_tests": "passed_fmt_recheck_clippy_and_workspace_tests",
+    "cargo_fmt_check": "passed_after_focused_recheck_orbstack_rust_1_97_1",
+    "cargo_clippy": "passed_orbstack_rust_1_97_1_locked_workspace_all_targets_all_features",
+    "workspace_tests": "passed_orbstack_rust_1_97_1_locked_workspace_all_targets_all_features",
+    "acceptance_script_syntax": "passed_orbstack_three_scripts",
+    "kubernetes_dry_run": "passed_no_apply",
+    "deploy_contract": "configured_guaranteed_4cpu_8gib",
+    "arm64_image_build": "passed_orbstack_linux_arm64",
+    "arm64_functional_smoke": "passed_container_functional_smoke_read_only_root_sql_admin",
+    "amd64_image_build": "passed_orbstack_linux_amd64_id_sha256_24250aff58fcd7a57c0162168420c5457ac3e4c8725e406d5ba1b5240fc62d13",
+    "amd64_functional_smoke": "passed_container_functional_smoke_read_only_root_sql_admin",
+    "short_qualification_8cpu_16gib_superseded": {
+      "status": "passed_historical_not_current_contract",
+      "run_id": "v020-short-r1-20260827",
+      "rows": 1000000,
+      "connections": 256,
+      "active_workers": 64,
+      "rounds": 1,
+      "duration_seconds": 60,
+      "tps": 539.0950042005965,
+      "p95_us": 158334,
+      "errors": 0,
+      "unrecovered_errors": 0,
+      "protocol_errors": 0,
+      "connection_257": "rejected",
+      "reconnect": "passed",
+      "cgroup": {
+        "nano_cpus": 8000000000,
+        "memory_bytes": 17179869184,
+        "memory_swap_bytes": 17179869184
+      },
+      "formal_absolute_thresholds": "single_round_numeric_comparison_only_not_formal_pass"
+    },
+    "short_qualification_4cpu_8gib": "recorded_nonformal",
+    "formal_evidence": "completed_not_accepted_performance",
+    "recovery_evidence": "attempted_not_accepted_injection_failed",
+    "functional_matrix": "arm64_and_amd64_pass",
+    "release_publication": "authorized_pending_tag_workflow"
+  },
+  "exclusions": [
+    "1TiB",
+    "TPC-C_and_general_transactions",
+    "AWS_S3",
+    "Pod_deletion",
+    "node_failure",
+    "multi_node_HA",
+    "automatic_leader_election",
+    "local_persistence",
+    "amd64_performance_claim"
+  ],
+  "release_policy": {
+    "main_commit": "authorized_for_v0.2.0_prerelease",
+    "tag": "v0.2.0_authorized_for_prerelease",
+    "github_release": "prerelease_with_unmet_gates_disclosed",
+    "ghcr": "versioned_v0.2.0_only_no_latest"
+  }
+}

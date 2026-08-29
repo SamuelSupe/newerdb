@@ -14,6 +14,16 @@ RUN --mount=type=secret,id=cargo-ca,target=/run/secrets/cargo-ca,required=false 
 
 FROM debian:bookworm-slim AS runtime
 
+ARG VERSION=0.2.0
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="NewerDB" \
+      org.opencontainers.image.description="Single-active MinIO-backed OLTP database" \
+      org.opencontainers.image.source="https://github.com/SamuelSupe/newerdb" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$REVISION" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 RUN apt-get update \
     && apt-get install --no-install-recommends --yes ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

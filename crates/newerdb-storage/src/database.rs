@@ -71,7 +71,8 @@ pub struct DatabaseStore {
     // ETag as a remote CAS token and clears the cache on any failed commit.
     head_cache: Arc<Mutex<Option<VersionedHead>>>,
     // A token is body-validated once, then its durable ETag is checked before
-    // each write. A renewed token must pass full body validation again.
+    // each mutable head publication. A renewed token must pass full body
+    // validation again.
     validated_lease: Arc<Mutex<Option<LeaseToken>>>,
 }
 
@@ -207,7 +208,7 @@ impl DatabaseStore {
         lease: &LeaseToken,
         now_ms: i64,
     ) -> Result<DatabaseHead, StorageError> {
-        self.validate_lease(lease, now_ms).await?;
+        self.prepare_commit_lease(lease, now_ms).await?;
         let mut cache = self.head_cache.lock().await;
         let current = self.read_head().await?;
         if current.value.fencing_epoch > lease.record.fencing_epoch {
@@ -317,7 +318,10 @@ impl DatabaseStore {
             head_version.value.wal.clone(),
             transactions,
         );
-        match self.publish_batch_at(batch, now_ms, head_version).await {
+        match self
+            .publish_batch_at(lease, batch, now_ms, head_version)
+            .await
+        {
             Ok((result, head)) => {
                 *cache = Some(head);
                 Ok(result)
@@ -345,14 +349,17 @@ impl DatabaseStore {
         if batch.fencing_epoch != lease.record.fencing_epoch {
             return Err(StorageError::Fenced);
         }
-        self.validate_lease(lease, now_ms).await?;
+        self.prepare_commit_lease(lease, now_ms).await?;
 
         let mut cache = self.head_cache.lock().await;
         let head_version = match cache.clone() {
             Some(head) => head,
             None => self.read_head().await?,
         };
-        match self.publish_batch_at(batch, now_ms, head_version).await {
+        match self
+            .publish_batch_at(lease, batch, now_ms, head_version)
+            .await
+        {
             Ok((result, head)) => {
                 *cache = Some(head);
                 Ok(result)
@@ -366,6 +373,7 @@ impl DatabaseStore {
 
     async fn publish_batch_at(
         &self,
+        lease: &LeaseToken,
         batch: WalBatch,
         now_ms: i64,
         head_version: VersionedHead,
@@ -391,11 +399,15 @@ impl DatabaseStore {
         let wal_size_bytes = u64::try_from(wal_bytes.len()).map_err(|_| {
             StorageError::InvalidCommit("encoded WAL size is out of range".to_string())
         })?;
-        match self
-            .storage
-            .write_immutable(&wal_path, wal_bytes.clone())
-            .await
-        {
+        let (lease_result, wal_result) = tokio::join!(
+            self.storage.assert_etag(SYSTEM_LEASE_KEY, &lease.etag),
+            self.storage.write_immutable(&wal_path, wal_bytes.clone())
+        );
+        lease_result.map_err(|error| match error {
+            StorageError::Conflict { .. } => StorageError::Fenced,
+            other => other,
+        })?;
+        match wal_result {
             Ok(_) => {}
             Err(StorageError::Conflict { .. }) => {
                 // A retry may have already persisted the exact immutable WAL.
@@ -803,22 +815,26 @@ impl DatabaseStore {
     }
 
     async fn validate_lease(&self, lease: &LeaseToken, now_ms: i64) -> Result<(), StorageError> {
+        self.prepare_commit_lease(lease, now_ms).await?;
+        self.storage
+            .assert_etag(SYSTEM_LEASE_KEY, &lease.etag)
+            .await
+            .map_err(|error| match error {
+                StorageError::Conflict { .. } => StorageError::Fenced,
+                other => other,
+            })
+    }
+
+    async fn prepare_commit_lease(
+        &self,
+        lease: &LeaseToken,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
         if !lease.is_valid_at(now_ms) {
             return Err(StorageError::LeaseExpired);
         }
         let mut validated = self.validated_lease.lock().await;
         if validated.as_ref() == Some(lease) {
-            if let Err(error) = self
-                .storage
-                .assert_etag(SYSTEM_LEASE_KEY, &lease.etag)
-                .await
-            {
-                *validated = None;
-                return Err(match error {
-                    StorageError::Conflict { .. } => StorageError::Fenced,
-                    other => other,
-                });
-            }
             return Ok(());
         }
 

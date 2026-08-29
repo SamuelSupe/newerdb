@@ -606,6 +606,10 @@ impl DatabaseRuntime {
                 ),
             ));
         }
+        let oldest_read_sequence = self
+            .active_snapshots
+            .oldest_read_sequence()
+            .unwrap_or(sequence);
         let mut writes = Vec::with_capacity(mutations.len());
         for mutation in mutations {
             let table_id = mutation.table_id();
@@ -635,25 +639,33 @@ impl DatabaseRuntime {
                 let count = u64::from(row.is_some() && !existed);
                 self.table_row_counts.insert(table_id, count);
             }
-            self.tables
+            let versions = self
+                .tables
                 .entry(table_id)
                 .or_default()
                 .entry(key.clone())
-                .or_default()
-                .insert(0, RowVersion { sequence, row });
+                .or_default();
+            versions.insert(0, RowVersion { sequence, row });
+            truncate_inactive_versions(versions, oldest_read_sequence);
             writes.push((table_id, key));
         }
         self.committed_sequence = sequence;
         self.history
             .push_back(CommittedWriteSet { sequence, writes });
-        self.prune_inactive_versions();
+        self.prune_inactive_history();
         Ok(())
     }
 
     #[must_use]
     pub fn checkpoint_rows(&self) -> HashMap<Uuid, Vec<(Key, Row)>> {
+        self.checkpoint_rows_for(&self.tables.keys().copied().collect())
+    }
+
+    #[must_use]
+    pub fn checkpoint_rows_for(&self, table_ids: &HashSet<Uuid>) -> HashMap<Uuid, Vec<(Key, Row)>> {
         self.tables
             .iter()
+            .filter(|(table_id, _)| table_ids.contains(table_id))
             .map(|(table_id, rows)| {
                 let rows = rows
                     .iter()
@@ -674,8 +686,18 @@ impl DatabaseRuntime {
         &self,
         sequence: u64,
     ) -> HashMap<Uuid, Vec<(Key, Option<Row>)>> {
+        self.checkpoint_changes_after_excluding(sequence, &HashSet::new())
+    }
+
+    #[must_use]
+    pub fn checkpoint_changes_after_excluding(
+        &self,
+        sequence: u64,
+        excluded_table_ids: &HashSet<Uuid>,
+    ) -> HashMap<Uuid, Vec<(Key, Option<Row>)>> {
         self.tables
             .iter()
+            .filter(|(table_id, _)| !excluded_table_ids.contains(table_id))
             .filter_map(|(table_id, rows)| {
                 let changes = rows
                     .iter()
@@ -819,6 +841,19 @@ impl DatabaseRuntime {
     }
 
     pub fn prune_inactive_versions(&mut self) {
+        self.prune_inactive_history();
+        let oldest_read_sequence = self
+            .active_snapshots
+            .oldest_read_sequence()
+            .unwrap_or(self.committed_sequence);
+        for rows in self.tables.values_mut() {
+            for versions in rows.values_mut() {
+                truncate_inactive_versions(versions, oldest_read_sequence);
+            }
+        }
+    }
+
+    fn prune_inactive_history(&mut self) {
         let oldest_validation_sequence = self
             .active_snapshots
             .oldest_validation_sequence()
@@ -829,19 +864,6 @@ impl DatabaseRuntime {
             .is_some_and(|entry| entry.sequence <= oldest_validation_sequence)
         {
             self.history.pop_front();
-        }
-        let oldest_read_sequence = self
-            .active_snapshots
-            .oldest_read_sequence()
-            .unwrap_or(self.committed_sequence);
-        for rows in self.tables.values_mut() {
-            for versions in rows.values_mut() {
-                let keep = versions
-                    .iter()
-                    .position(|version| version.sequence <= oldest_read_sequence)
-                    .map_or(versions.len(), |position| position + 1);
-                versions.truncate(keep);
-            }
         }
     }
 
@@ -860,4 +882,12 @@ impl DatabaseRuntime {
             .map(Vec::len)
             .sum()
     }
+}
+
+fn truncate_inactive_versions(versions: &mut Vec<RowVersion>, oldest_read_sequence: u64) {
+    let keep = versions
+        .iter()
+        .position(|version| version.sequence <= oldest_read_sequence)
+        .map_or(versions.len(), |position| position + 1);
+    versions.truncate(keep);
 }

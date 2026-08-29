@@ -1,18 +1,21 @@
-# NewerDB operations guide
+# NewerDB v0.2.0 prerelease operations guide
 
-This guide describes the supported single-active deployment shape. It is an
-operational runbook, not a high-availability or service-level guarantee.
-NewerDB has one active writer and stores its durable authority in an
-S3-compatible bucket/prefix. The local container filesystem is disposable.
-The Kubernetes example deliberately uses one replica and does not claim
-multi-active operation, replication, or zero-downtime failover.
+This guide describes the release-gated prerelease shape: one active NewerDB
+instance with MinIO as the durable authority. It is an operational runbook,
+not a high-availability, production-readiness, or service-level guarantee.
+The local container filesystem is disposable. The Kubernetes example uses one
+replica and does not claim multi-active operation, replication, or
+zero-downtime failover. The v0.2.0 GitHub publication is a prerelease:
+arm64/amd64 functional smoke evidence is recorded, but formal 4C8G release
+admission and same-Pod Kubernetes recovery remain unaccepted. Operators must
+not treat this build as production ready.
 
 ## Deployment prerequisites
 
 Provide the following before starting a node:
 
-- an S3-compatible bucket with the required conditional-write, range-read,
-  list, delete, and strong read-after-write semantics;
+- a MinIO bucket with the required conditional-write, range-read, list,
+  delete, and strong read-after-write semantics;
 - a unique root prefix reserved for this instance;
 - an object-store identity with only the bucket/prefix permissions needed by
   the deployment;
@@ -23,7 +26,7 @@ Provide the following before starting a node:
 Do not put access keys, passwords, private keys, or client certificates in
 `server.toml`, Git, command arguments, or acceptance reports.
 
-The server's current production-facing configuration includes:
+The candidate's MinIO configuration shape is:
 
 ```toml
 [server]
@@ -36,9 +39,9 @@ allow_insecure_remote = false
 [storage]
 backend = "s3"
 bucket = "newerdb"
-root = "newerdb/production"
+root = "newerdb/v0.2-candidate"
 region = "us-east-1"
-endpoint = "https://s3.example.invalid"
+endpoint = "https://minio.example.invalid"
 
 [security]
 tls_cert = "/etc/newerdb/tls/tls.crt"
@@ -55,6 +58,10 @@ documented client compatibility requirement requires otherwise.
 `server.client_read_timeout_seconds` bounds an idle protocol read and must be
 between 1 and 86,400. A non-loopback listener without a certificate/key pair
 is rejected unless `allow_insecure_remote = true` is explicitly enabled.
+
+For v0.2.0, formal storage evidence is MinIO-only. The `s3` backend name is
+the protocol adapter used to reach MinIO; it is not a certification of AWS S3
+or of arbitrary S3-compatible providers.
 
 ## Container deployment
 
@@ -86,13 +93,28 @@ docker run --rm --env-file newerdb.env \
   --bucket "$NEWERDB_S3_BUCKET" --endpoint "$NEWERDB_S3_ENDPOINT"
 ```
 
-## Kubernetes example
+## Kubernetes candidate shape
 
-The manifests in [`deploy/`](../deploy/) provide a single-replica
-`Deployment`, a `ClusterIP` Service, a ConfigMap, TLS/mTLS mounts, an
-`emptyDir` scratch volume, health probes, resource limits, and a read-only
-root filesystem. They intentionally use `strategy: Recreate` and
-`replicas: 1`; do not scale this Deployment horizontally.
+The manifests in [`deploy/`](../deploy/) describe the candidate image
+`ghcr.io/samuelsupe/newerdb:0.2.0`, a single-replica `Deployment`, a
+`ClusterIP` Service, a ConfigMap, TLS/mTLS mounts, an `emptyDir` scratch
+volume, health probes, resource limits, and a read-only root filesystem. The
+image reference is a deployment configuration, not evidence that v0.2.0 has
+been published.
+
+The candidate requires `strategy: Recreate` and `replicas: 1`; do not scale
+this Deployment horizontally. Its NewerDB container requests and limits
+exactly `4` CPU and `8Gi` memory. Equal requests and limits for both
+resources give the Pod Kubernetes `Guaranteed` QoS. `/tmp` is scratch only;
+durable state remains in MinIO. The resource shape is a hard acceptance
+condition, not a measured capacity result.
+
+The formal arm64 performance run is a separate gate. It may execute in Docker
+or an equivalent cgroup, provided the single active NewerDB process is
+constrained to exactly `4 CPU` and `8 GiB` with MinIO as its durable backend.
+The Kubernetes `Guaranteed` Pod applies to deployment shape and the same-Pod
+PID 1 recovery gate; the formal run is not required to execute inside that
+Pod.
 
 Create credentials out of band. The committed
 [`deploy/secret.example.yaml`](../deploy/secret.example.yaml) is a placeholder
@@ -118,11 +140,13 @@ The example uses `NEWERDB_NODE_ID` from the Pod name, mounts credentials only
 as environment variables, mounts certificates read-only, drops Linux
 capabilities, disables service-account token automount, and provides `/tmp`
 as the only writable filesystem path. The 45-second termination grace period
-is a scheduling aid; it is not a measured recovery-time guarantee.
+is a scheduling aid; it is not a measured recovery-time guarantee. The
+readiness and liveness probes do not by themselves prove the v0.2 recovery
+gate.
 
 ## First initialization and health checks
 
-Initialize an empty production prefix once, before starting the daemon:
+Initialize an empty deployment prefix once, before starting the daemon:
 
 ```sh
 newerdb admin init --backend s3 --root "$NEWERDB_STORAGE_ROOT" \
@@ -145,6 +169,65 @@ lease holder and becomes 503 while recovering or fenced. The Prometheus
 endpoint includes connection, query/error, commit, fencing, duration,
 object-store, block-cache, and group-commit counters. Metrics are in-memory
 observability and are not recovery state.
+
+## Same-Pod PID 1 SIGKILL recovery gate
+
+This is the only Kubernetes fault covered by the v0.2.0 candidate. It sends
+`SIGKILL` to PID 1 in the NewerDB container and requires the kubelet to restart
+that container in the **same Pod**. It does not delete the Pod, test node
+failure, or establish multi-node high availability. The gate is still
+`PENDING`; the steps below describe evidence to collect, not a completed
+result.
+
+Before the fault, use a pre-created test table and record its row count, a
+known point-read result, and a durable marker value. Record the Pod UID,
+NewerDB container ID, container restart count, `/readyz` result, and the
+MinIO root identifier. Keep credentials out of commands and evidence.
+
+1. Identify the current Pod and capture its identity and restart count:
+
+   ```sh
+   pod=$(kubectl -n newerdb get pods -l app.kubernetes.io/name=newerdb \
+     -o jsonpath='{.items[0].metadata.name}')
+   kubectl -n newerdb get pod "$pod" -o wide
+   kubectl -n newerdb get pod "$pod" -o jsonpath='{.metadata.uid}{"\n"}'
+   kubectl -n newerdb get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="newerdbd")].containerID}{"\n"}'
+   kubectl -n newerdb get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="newerdbd")].restartCount}{"\n"}'
+   ```
+
+2. Run the point read and write-marker check with the preconfigured SQL client,
+   and save the successful result. The marker must be in the MinIO-backed
+   table, not in `/tmp` or another local scratch file.
+
+3. Start the recovery timer and kill only PID 1 in the current container:
+
+   ```sh
+   recovery_start=$(date +%s)
+   kubectl -n newerdb exec "$pod" -c newerdbd -- \
+     /bin/sh -c 'kill -KILL 1'
+   ```
+
+4. Observe the same Pod until the `newerdbd` container is running and ready.
+   A readiness transition is useful evidence, but it is not by itself the
+   acceptance condition:
+
+   ```sh
+   kubectl -n newerdb wait --for=condition=ready "pod/$pod" --timeout=60s
+   kubectl -n newerdb get pod "$pod" -o wide
+   ```
+
+5. Within 60 seconds of the `SIGKILL`, confirm all of the following and record
+   timestamps: the Pod UID is unchanged, the container ID changed, the
+   restart count increased, a point read succeeds, a write of a new durable
+   marker succeeds, and a subsequent read returns that marker. Validate the
+   row count and marker from MinIO-backed state after the write. A failed SQL
+   operation, protocol error, recreated Pod, or marker found only in local
+   scratch makes the gate incomplete.
+
+The result packet must include the before/after identities, restart count,
+SQL timings, row and marker validation, Pod events, cleanup status, and the
+exact image/artifact digest. Do not turn this scoped same-Pod check into an
+RTO, RPO, fresh-server takeover, Pod-deletion, or node-failure promise.
 
 ## Snapshots, compaction, and restore
 
@@ -222,15 +305,18 @@ During an incident:
 
 ## Recovery objectives and known limits
 
-RPO and RTO are **not committed** by this repository. The recorded 10M-row
-same-dataset takeover was 38 seconds in one OrbStack MinIO run, but the 1 TiB
-and 60-second takeover gate remains pending. It must not be turned into a
-customer promise. Provider latency, object-store behavior, dataset size,
-compaction state, query load, network partition duration, and Kubernetes
-scheduling can all change recovery time.
+The v0.2.0 prerelease has one unaccepted recovery condition: after a PID 1
+`SIGKILL`, kubelet must restart the NewerDB container in the same Pod and SQL
+read/write plus a MinIO-backed durable marker must succeed within 60 seconds.
+This is a release gate, not a committed RPO/RTO or customer promise. The
+recorded r1 attempt did not restart the container and therefore provides no
+accepted post-fault recovery evidence.
 
-The deployment also does not provide replication, hot standby, multiple active
-writers, distributed execution, PostgreSQL/MySQL wire compatibility, or
-zero-data-loss failover. Use the release gate and the evidence links in
-[`final-report.md`](../.workflow/newerdb-single-node/final-report.md) to
-separate measured behavior from unverified production claims.
+The condition does not cover a fresh-server takeover, Pod deletion, node
+failure, network partitions, multi-node HA, or automatic leader election. The
+deployment also does not provide replication, hot standby, multiple active
+writers, distributed execution, PostgreSQL/MySQL wire compatibility,
+zero-data-loss failover, local persistence, or amd64 performance evidence.
+AWS S3 and arbitrary S3-compatible providers are outside the formal v0.2
+boundary; use MinIO for candidate acceptance. See the [v0.2 acceptance
+packet](../.workflow/newerdb-v0-2/) for the current gate state.

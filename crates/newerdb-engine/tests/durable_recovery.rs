@@ -1041,7 +1041,7 @@ async fn fresh_recovery_prunes_secondary_index_sst_blocks_for_equality_lookup() 
     assert_eq!(
         after_first.block_cache_misses - baseline.block_cache_misses,
         1,
-        "the matching row SST should miss the decoded cache once"
+        "only the matching row SST should enter the row-block cache"
     );
     assert_eq!(after_first.block_cache_hits, baseline.block_cache_hits);
 
@@ -1061,11 +1061,16 @@ async fn fresh_recovery_prunes_secondary_index_sst_blocks_for_equality_lookup() 
     assert_eq!(
         after_repeat.reads - after_first.reads,
         index_files.len() as u64,
-        "the current physical index path rereads its immutable index block"
+        "a repeated lookup should reread physical index blocks but reuse the matching row SST"
     );
     assert_eq!(
         after_repeat.block_cache_misses,
         after_first.block_cache_misses
+    );
+    assert_eq!(
+        after_repeat.block_cache_hits - after_first.block_cache_hits,
+        1,
+        "the repeated lookup should hit the matching row block"
     );
 }
 
@@ -1187,11 +1192,16 @@ async fn fresh_recovery_applies_post_checkpoint_secondary_index_wal_mutations() 
     let after_delete = metrics.snapshot();
     assert_eq!(
         after_delete.reads - after_old.reads,
-        index_files.len() as u64 + 1
+        index_files.len() as u64 + 1,
+        "the physical index and matching row block should be read"
     );
     assert_eq!(
         after_delete.block_cache_misses - after_old.block_cache_misses,
         1
+    );
+    assert_eq!(
+        after_delete.block_cache_hits - after_old.block_cache_hits,
+        0
     );
 }
 
@@ -1497,13 +1507,23 @@ async fn fresh_recovery_insert_child_loads_lazy_parent_for_foreign_key() {
         }
     }
     let after_insert = metrics.snapshot();
-    let expected_loads = (parent_files + child_files) as u64;
-    assert!(after_insert.reads - baseline.reads >= expected_loads);
-    assert_eq!(
-        after_insert.block_cache_misses - baseline.block_cache_misses,
-        expected_loads
+    let expected_reads = (parent_files + child_files) as u64;
+    let required_cache_loads = parent_files as u64;
+    let cache_hits = after_insert.block_cache_hits - baseline.block_cache_hits;
+    let cache_misses = after_insert.block_cache_misses - baseline.block_cache_misses;
+    assert!(
+        after_insert.reads - baseline.reads >= expected_reads,
+        "foreign-key validation must access every candidate SST"
     );
-    assert_eq!(after_insert.block_cache_hits, baseline.block_cache_hits);
+    assert_eq!(
+        cache_hits + cache_misses,
+        required_cache_loads,
+        "foreign-key validation must account for every required cache lookup"
+    );
+    assert!(
+        cache_misses > 0,
+        "foreign-key validation must load the required parent SSTs"
+    );
 }
 
 #[tokio::test]
@@ -1591,7 +1611,7 @@ async fn current_checkpoint_evicts_idle_baseline_and_reloads_from_block_cache() 
     let after_checkpoint = metrics.snapshot();
     let (current_before, max_bytes) = engine.sst_block_cache_usage().await;
     assert_eq!(current_before, 0, "checkpoint publication should stay lazy");
-    assert_eq!(max_bytes, 512 * 1024 * 1024);
+    assert_eq!(max_bytes, 2 * 1024 * 1024 * 1024);
 
     assert_eq!(
         query_rows(
@@ -1625,7 +1645,7 @@ async fn current_checkpoint_evicts_idle_baseline_and_reloads_from_block_cache() 
         "decoded SST payload should occupy the cache"
     );
     assert!(current_after <= max_bytes);
-    assert_eq!(max_bytes, 512 * 1024 * 1024);
+    assert_eq!(max_bytes, 2 * 1024 * 1024 * 1024);
 
     assert_eq!(
         query_rows(
@@ -2714,6 +2734,19 @@ async fn incremental_checkpoint_secondary_index_merges_l0_overlays_and_l1_prunin
     )
     .await
     .expect("indexed incremental INSERT should commit");
+    let wide_index_key_a = format!("za{}", "a".repeat(600_000));
+    let wide_index_key_b = format!("zb{}", "b".repeat(600_000));
+    execute_with_parameters(
+        &engine_a,
+        &mut session_a,
+        "INSERT INTO indexed_sst_rows VALUES (6, $1, 'wide index key a'), (7, $2, 'wide index key b')",
+        &[
+            Value::String(wide_index_key_a),
+            Value::String(wide_index_key_b),
+        ],
+    )
+    .await
+    .expect("wide index keys should create unrelated L0 index blocks");
     engine_a
         .checkpoint_all()
         .await
@@ -2760,15 +2793,18 @@ async fn incremental_checkpoint_secondary_index_merges_l0_overlays_and_l1_prunin
         .iter()
         .filter(|file| file.level == 0)
         .collect::<Vec<_>>();
-    assert!(!index_l0_files.is_empty());
+    assert!(
+        index_l0_files.len() >= 3,
+        "wide index keys should split the L0 index overlay into multiple blocks"
+    );
     assert!(index_files.iter().any(|file| file.level == 1));
     assert_eq!(
         index_l0_files
             .iter()
             .map(|file| file.entry_count)
             .sum::<u64>(),
-        4,
-        "index L0 must contain the UPDATE delete/put pair, DELETE, and INSERT"
+        6,
+        "index L0 must contain the UPDATE delete/put pair, DELETE, and three INSERTs"
     );
 
     let metrics = storage_b.metrics();
@@ -2800,14 +2836,14 @@ async fn incremental_checkpoint_secondary_index_merges_l0_overlays_and_l1_prunin
     );
     let after_moved = metrics.snapshot();
     let moved_reads = after_moved.reads - baseline.reads;
-    assert!(
-        moved_reads > index_l0_files.len() as u64
-            && moved_reads < manifest.files.len() as u64 + index_files.len() as u64,
-        "new index value should read the L1/L0 index blocks and matching row blocks, not the full row SST set"
+    assert_eq!(
+        moved_reads, 3,
+        "new index value should read only its matching index block, L1 baseline block, and L0 overlay block"
     );
     assert_eq!(
         after_moved.block_cache_misses - baseline.block_cache_misses,
-        l0_files.len() as u64 + 1
+        2,
+        "only the matching L1 and L0 row blocks should enter the row-block cache"
     );
 
     assert!(
@@ -2984,7 +3020,7 @@ async fn serializable_snapshot_reads_unloaded_l1_after_incremental_checkpoint() 
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
+async fn automatic_l0_compaction_carries_to_l3_and_preserves_tombstones() {
     let (_temp_fs, storage_config, engine_a, database_id, table_id, index_id) =
         setup_large_index_checkpoint(true).await;
     let initial = read_manifest(
@@ -3009,7 +3045,7 @@ async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
         .open_session(24, "NEWERDB", "test_user")
         .await
         .expect("automatic L0 compaction session should open");
-    for version in 1..=9 {
+    for version in 1..=18 {
         engine_a
             .renew_lease()
             .await
@@ -3045,17 +3081,32 @@ async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
         .iter()
         .filter(|file| file.table_id == table_id.to_string() && file.level == 0)
         .collect::<Vec<_>>();
-    assert!(!l0_files.is_empty());
     assert!(
-        l0_files.len() < 8,
-        "L0 file count should fall below the trigger"
+        l0_files.is_empty(),
+        "automatic L0 compaction must clear the trigger batch"
     );
+    let l2_files = compacted
+        .files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.level == 2)
+        .collect::<Vec<_>>();
+    assert!(
+        l2_files.is_empty(),
+        "second automatic L0 compaction must carry and clear the occupied L2 rows"
+    );
+    let l3_files = compacted
+        .files
+        .iter()
+        .filter(|file| file.table_id == table_id.to_string() && file.level == 3)
+        .collect::<Vec<_>>();
+    assert!(!l3_files.is_empty());
     assert!(
         compacted
             .files
             .iter()
-            .all(|file| file.table_id != table_id.to_string() || file.level <= 1),
-        "automatic L0 compaction must not rewrite the L1 baseline"
+            .all(|file| file.table_id != table_id.to_string()
+                || (file.level == 1 || file.level == 3)),
+        "automatic L0 compaction must retain L1 and publish the carried L3 rows"
     );
     assert_eq!(
         compacted
@@ -3072,8 +3123,33 @@ async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
         .iter()
         .filter(|file| file.index_id == index_id.to_string() && file.level == 0)
         .collect::<Vec<_>>();
-    assert!(!index_l0_files.is_empty());
-    assert!(index_l0_files.len() < 8);
+    assert!(
+        index_l0_files.is_empty(),
+        "automatic L0 compaction must clear the trigger batch for indexes"
+    );
+    let index_l2_files = compacted
+        .index_files
+        .iter()
+        .filter(|file| file.index_id == index_id.to_string() && file.level == 2)
+        .collect::<Vec<_>>();
+    assert!(
+        index_l2_files.is_empty(),
+        "second automatic L0 compaction must carry and clear the occupied L2 index"
+    );
+    let index_l3_files = compacted
+        .index_files
+        .iter()
+        .filter(|file| file.index_id == index_id.to_string() && file.level == 3)
+        .collect::<Vec<_>>();
+    assert!(!index_l3_files.is_empty());
+    assert!(
+        compacted
+            .index_files
+            .iter()
+            .all(|file| file.index_id != index_id.to_string()
+                || (file.level == 1 || file.level == 3)),
+        "automatic L0 compaction must retain L1 and publish the carried L3 index"
+    );
 
     let engine_b = Engine::recover_at(
         compacted_storage,
@@ -3082,7 +3158,7 @@ async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
         Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
     )
     .await
-    .expect("fresh node should recover the L1 plus compacted L0 state");
+    .expect("fresh node should recover the L1 plus carried L3 state");
     let mut session_b = engine_b
         .open_session(25, "NEWERDB", "test_user")
         .await
@@ -3092,10 +3168,10 @@ async fn automatic_l0_compaction_preserves_l1_and_index_tombstones() {
             execute(
                 &engine_b,
                 &mut session_b,
-                "SELECT id FROM indexed_sst_rows WHERE token = 'version-9'",
+                "SELECT id FROM indexed_sst_rows WHERE token = 'version-18'",
             )
             .await
-            .expect("latest compacted index value should resolve"),
+            .expect("latest carried index value should resolve"),
         ),
         vec![vec![Value::BigInt(1)]]
     );
@@ -3213,7 +3289,7 @@ async fn count_star_uses_persisted_row_count_without_loading_row_ssts() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn compact_all_promotes_levels_and_recovers_data() {
+async fn compact_all_resets_to_l1_and_recovers_data() {
     let (_temp_fs, storage_config, engine_a, database_id, table_id, _index_id) =
         setup_large_index_checkpoint(true).await;
     let mut session_a = engine_a
@@ -3256,14 +3332,14 @@ async fn compact_all_promotes_levels_and_recovers_data() {
             .any(|file| file.table_id == table_id.to_string() && file.level == 0)
     );
 
-    let assert_compaction_level = |manifest: &newerdb_storage::Manifest, expected_level: u32| {
+    let assert_compaction_level = |manifest: &newerdb_storage::Manifest| {
         let table_files = manifest
             .files
             .iter()
             .filter(|file| file.table_id == table_id.to_string())
             .collect::<Vec<_>>();
         assert!(!table_files.is_empty());
-        assert!(table_files.iter().all(|file| file.level == expected_level));
+        assert!(table_files.iter().all(|file| file.level == 1));
         assert!(
             manifest
                 .files
@@ -3277,14 +3353,14 @@ async fn compact_all_promotes_levels_and_recovers_data() {
             .filter(|file| file.table_id == table_id.to_string())
             .collect::<Vec<_>>();
         assert!(!index_files.is_empty());
-        assert!(index_files.iter().all(|file| file.level == expected_level));
+        assert!(index_files.iter().all(|file| file.level == 1));
     };
 
     let cache_before_compaction = engine_a.sst_block_cache_usage().await;
     engine_a
         .compact_all()
         .await
-        .expect("forced compaction should promote L1 and L0 into L2");
+        .expect("forced compaction should reset every table level to L1");
     assert_eq!(
         engine_a.sst_block_cache_usage().await,
         cache_before_compaction,
@@ -3293,17 +3369,17 @@ async fn compact_all_promotes_levels_and_recovers_data() {
     let mut after_compaction_storage =
         build_storage(&storage_config).expect("post-compaction storage should initialize");
     let mut after_compaction = read_manifest(&after_compaction_storage, database_id).await;
-    assert_compaction_level(&after_compaction, 2);
+    assert_compaction_level(&after_compaction);
 
-    for expected_level in [3, 4, 4] {
+    for _ in 0..3 {
         engine_a
             .compact_all()
             .await
-            .expect("forced compaction should advance and cap the SST level");
+            .expect("repeated forced compaction should keep every table at L1");
         after_compaction_storage =
             build_storage(&storage_config).expect("post-compaction storage should initialize");
         after_compaction = read_manifest(&after_compaction_storage, database_id).await;
-        assert_compaction_level(&after_compaction, expected_level);
+        assert_compaction_level(&after_compaction);
     }
     assert_eq!(
         engine_a.sst_block_cache_usage().await,
@@ -3318,7 +3394,7 @@ async fn compact_all_promotes_levels_and_recovers_data() {
         Utc::now().timestamp_millis() + LEASE_TTL_MS + CLOCK_SKEW_MS + 1,
     )
     .await
-    .expect("fresh recovery should load the compacted L4 manifest");
+    .expect("fresh recovery should load the compacted L1 manifest");
     let mut session_b = engine_b
         .open_session(23, "NEWERDB", "test_user")
         .await
