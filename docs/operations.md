@@ -1,14 +1,35 @@
-# NewerDB v0.2.0 prerelease operations guide
+# NewerDB v0.3.0 prerelease operations guide
 
 This guide describes the release-gated prerelease shape: one active NewerDB
 instance with MinIO as the durable authority. It is an operational runbook,
 not a high-availability, production-readiness, or service-level guarantee.
 The local container filesystem is disposable. The Kubernetes example uses one
 replica and does not claim multi-active operation, replication, or
-zero-downtime failover. The v0.2.0 GitHub publication is a prerelease:
-arm64/amd64 functional smoke evidence is recorded, but formal 4C8G release
-admission and same-Pod Kubernetes recovery remain unaccepted. Operators must
-not treat this build as production ready.
+zero-downtime failover. The v0.3.0 release target is an engineering
+prerelease: arm64/amd64 functional evidence is retained, r39 supplies a
+single-round arm64 comparison pass, and the exact formal 4C8G performance gate
+remains blocked. The published-image P0-B r4 recovery qualification is
+documented separately below. Operators must not treat this build as production
+ready.
+
+## v0.3.0 evidence boundary
+
+The v0.3.0 candidate is based on r39, not on a completed formal release gate.
+The one-round run used arm64/aarch64, exact NewerDB `4 CPU/8 GiB`, MinIO,
+10M rows, 256 connections, 64 active workers, and 120 seconds. It recorded
+`438.663208` TPS, `205232us` p95, 52,679 operations, and zero workload errors,
+unrecovered errors, and protocol errors. Connection 257 was rejected, reconnect
+succeeded, and cleanup was clear. Because r38/r39 are two non-formal runs with
+variance, this is comparison evidence only.
+
+The formal gate still requires three 600-second rounds, median p95
+`<=205.44 ms`, median TPS `>=380.483`, round variation `<=15%`, zero
+unrecovered/protocol errors, connection 257 rejection, reconnect, and cleanup.
+P0-A formal requalification remains blocked. P0-B r4 separately passed the
+published-image same-Pod PID 1 `SIGKILL` qualification in 36 seconds with a
+`Guaranteed` 4C8G Pod, unchanged Pod identity, changed container identity,
+SQL read/write, durable-marker validation, and exact namespace/TLS cleanup.
+That recovery result does not authorize P0-A or stable-release admission.
 
 ## Deployment prerequisites
 
@@ -39,7 +60,7 @@ allow_insecure_remote = false
 [storage]
 backend = "s3"
 bucket = "newerdb"
-root = "newerdb/v0.2-candidate"
+root = "newerdb/v0.3-candidate"
 region = "us-east-1"
 endpoint = "https://minio.example.invalid"
 
@@ -59,7 +80,7 @@ documented client compatibility requirement requires otherwise.
 between 1 and 86,400. A non-loopback listener without a certificate/key pair
 is rejected unless `allow_insecure_remote = true` is explicitly enabled.
 
-For v0.2.0, formal storage evidence is MinIO-only. The `s3` backend name is
+For v0.3.0, formal storage evidence is MinIO-only. The `s3` backend name is
 the protocol adapter used to reach MinIO; it is not a certification of AWS S3
 or of arbitrary S3-compatible providers.
 
@@ -96,11 +117,11 @@ docker run --rm --env-file newerdb.env \
 ## Kubernetes candidate shape
 
 The manifests in [`deploy/`](../deploy/) describe the candidate image
-`ghcr.io/samuelsupe/newerdb:0.2.0`, a single-replica `Deployment`, a
+`ghcr.io/samuelsupe/newerdb:0.3.0`, a single-replica `Deployment`, a
 `ClusterIP` Service, a ConfigMap, TLS/mTLS mounts, an `emptyDir` scratch
 volume, health probes, resource limits, and a read-only root filesystem. The
-image reference is a deployment configuration, not evidence that v0.2.0 has
-been published.
+image reference is a deployment configuration; the v0.3.0 tag workflow must
+publish the image before a pull can succeed.
 
 The candidate requires `strategy: Recreate` and `replicas: 1`; do not scale
 this Deployment horizontally. Its NewerDB container requests and limits
@@ -141,7 +162,7 @@ as environment variables, mounts certificates read-only, drops Linux
 capabilities, disables service-account token automount, and provides `/tmp`
 as the only writable filesystem path. The 45-second termination grace period
 is a scheduling aid; it is not a measured recovery-time guarantee. The
-readiness and liveness probes do not by themselves prove the v0.2 recovery
+readiness and liveness probes do not by themselves prove the v0.3 recovery
 gate.
 
 ## First initialization and health checks
@@ -170,14 +191,15 @@ endpoint includes connection, query/error, commit, fencing, duration,
 object-store, block-cache, and group-commit counters. Metrics are in-memory
 observability and are not recovery state.
 
-## Same-Pod PID 1 SIGKILL recovery gate
+## Same-Pod PID 1 SIGKILL recovery qualification
 
-This is the only Kubernetes fault covered by the v0.2.0 candidate. It sends
+This is the only Kubernetes fault covered by the v0.3.0 candidate. It sends
 `SIGKILL` to PID 1 in the NewerDB container and requires the kubelet to restart
 that container in the **same Pod**. It does not delete the Pod, test node
-failure, or establish multi-node high availability. The gate is still
-`PENDING`; the steps below describe evidence to collect, not a completed
-result.
+failure, or establish multi-node high availability. The published-image r4
+qualification is `PASS`. The evidence is scoped to one
+Pod and one container restart; the steps below remain the reproducible operator
+procedure and do not expand the guarantee.
 
 Before the fault, use a pre-created test table and record its row count, a
 known point-read result, and a durable marker value. Record the Pod UID,
@@ -305,18 +327,18 @@ During an incident:
 
 ## Recovery objectives and known limits
 
-The v0.2.0 prerelease has one unaccepted recovery condition: after a PID 1
-`SIGKILL`, kubelet must restart the NewerDB container in the same Pod and SQL
-read/write plus a MinIO-backed durable marker must succeed within 60 seconds.
-This is a release gate, not a committed RPO/RTO or customer promise. The
-recorded r1 attempt did not restart the container and therefore provides no
-accepted post-fault recovery evidence.
+The v0.3.0 prerelease carries a scoped published-image recovery qualification:
+after a PID 1 `SIGKILL`, kubelet restarted the NewerDB container in the same
+Pod and SQL read/write plus a MinIO-backed durable marker succeeded within
+`36s`. This is a release gate result, not a committed RPO/RTO or customer
+promise. The earlier v0.2.0 r1 attempt did not restart the container and is
+retained as historical incomplete evidence.
 
 The condition does not cover a fresh-server takeover, Pod deletion, node
 failure, network partitions, multi-node HA, or automatic leader election. The
 deployment also does not provide replication, hot standby, multiple active
 writers, distributed execution, PostgreSQL/MySQL wire compatibility,
 zero-data-loss failover, local persistence, or amd64 performance evidence.
-AWS S3 and arbitrary S3-compatible providers are outside the formal v0.2
-boundary; use MinIO for candidate acceptance. See the [v0.2 acceptance
+AWS S3 and arbitrary S3-compatible providers are outside the formal v0.3
+boundary; use MinIO for candidate acceptance. See the [acceptance
 packet](../.workflow/newerdb-v0-2/) for the current gate state.

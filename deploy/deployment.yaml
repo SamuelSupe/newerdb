@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: newerdbd
-          image: ghcr.io/samuelsupe/newerdb:0.2.0
+          image: ghcr.io/samuelsupe/newerdb:0.3.0
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/newerdb/server.toml"]
           ports:

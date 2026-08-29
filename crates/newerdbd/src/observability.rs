@@ -254,7 +254,17 @@ impl Observability {
                     "newerdb_object_bytes_total{{direction=\"write\"}} {}\n",
                     "# TYPE newerdb_block_cache_access_total counter\n",
                     "newerdb_block_cache_access_total{{result=\"hit\"}} {}\n",
-                    "newerdb_block_cache_access_total{{result=\"miss\"}} {}\n"
+                    "newerdb_block_cache_access_total{{result=\"miss\"}} {}\n",
+                    "# TYPE newerdb_storage_requests_total counter\n",
+                    "newerdb_storage_requests_total{{operation=\"stat\"}} {}\n",
+                    "newerdb_storage_requests_total{{operation=\"get\"}} {}\n",
+                    "newerdb_storage_requests_total{{operation=\"put_immutable\"}} {}\n",
+                    "newerdb_storage_requests_total{{operation=\"head_cas\"}} {}\n",
+                    "# TYPE newerdb_storage_request_duration_seconds_total counter\n",
+                    "newerdb_storage_request_duration_seconds_total{{operation=\"stat\"}} {}.{:06}\n",
+                    "newerdb_storage_request_duration_seconds_total{{operation=\"get\"}} {}.{:06}\n",
+                    "newerdb_storage_request_duration_seconds_total{{operation=\"put_immutable\"}} {}.{:06}\n",
+                    "newerdb_storage_request_duration_seconds_total{{operation=\"head_cas\"}} {}.{:06}\n"
                 ),
                 storage.reads,
                 storage.writes,
@@ -263,6 +273,18 @@ impl Observability {
                 storage.bytes_written,
                 storage.block_cache_hits,
                 storage.block_cache_misses,
+                storage.stat_total,
+                storage.get_total,
+                storage.immutable_put_total,
+                storage.head_cas_total,
+                storage.stat_duration_us_total / 1_000_000,
+                storage.stat_duration_us_total % 1_000_000,
+                storage.get_duration_us_total / 1_000_000,
+                storage.get_duration_us_total % 1_000_000,
+                storage.immutable_put_duration_us_total / 1_000_000,
+                storage.immutable_put_duration_us_total % 1_000_000,
+                storage.head_cas_duration_us_total / 1_000_000,
+                storage.head_cas_duration_us_total % 1_000_000,
             )
             .expect("writing metrics to a String cannot fail");
         }
@@ -286,12 +308,19 @@ impl Observability {
                     "# TYPE newerdb_group_commit_batches_total counter\n",
                     "newerdb_group_commit_batches_total {}\n",
                     "# TYPE newerdb_group_commit_max_transactions gauge\n",
-                    "newerdb_group_commit_max_transactions {}\n"
+                    "newerdb_group_commit_max_transactions {}\n",
+                    "# TYPE newerdb_durable_publish_total counter\n",
+                    "newerdb_durable_publish_total {}\n",
+                    "# TYPE newerdb_durable_publish_duration_seconds_total counter\n",
+                    "newerdb_durable_publish_duration_seconds_total {}.{:06}\n"
                 ),
                 commit.wal_batches,
                 commit.wal_transactions,
                 commit.grouped_batches,
                 commit.max_transactions_per_batch,
+                commit.durable_publish_total,
+                commit.durable_publish_duration_us_total / 1_000_000,
+                commit.durable_publish_duration_us_total % 1_000_000,
             )
             .expect("writing metrics to a String cannot fail");
         }
@@ -453,6 +482,10 @@ mod tests {
             "newerdb_object_operations_total{operation=\"read\"} 1\n",
             "newerdb_object_operations_total{operation=\"write\"} 1\n",
             "newerdb_object_operations_total{operation=\"delete\"} 1\n",
+            "newerdb_storage_requests_total{operation=\"stat\"} 1\n",
+            "newerdb_storage_requests_total{operation=\"get\"} 1\n",
+            "newerdb_storage_requests_total{operation=\"put_immutable\"} 1\n",
+            "newerdb_storage_requests_total{operation=\"head_cas\"} 0\n",
         ] {
             assert!(
                 metrics.contains(expected),
@@ -480,6 +513,8 @@ mod tests {
             "newerdb_wal_transactions_total 0",
             "newerdb_group_commit_batches_total 0",
             "newerdb_group_commit_max_transactions 0",
+            "newerdb_durable_publish_total 0",
+            "newerdb_durable_publish_duration_seconds_total 0.000000",
         ];
         for line in expected {
             assert_eq!(

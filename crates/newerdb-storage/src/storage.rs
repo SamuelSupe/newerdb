@@ -4,7 +4,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opendal::{Operator, options};
 use sha2::{Digest, Sha256};
@@ -59,6 +59,14 @@ struct StorageMetricsInner {
     bytes_written: AtomicU64,
     block_cache_hits: AtomicU64,
     block_cache_misses: AtomicU64,
+    stat_total: AtomicU64,
+    stat_duration_us_total: AtomicU64,
+    get_total: AtomicU64,
+    get_duration_us_total: AtomicU64,
+    immutable_put_total: AtomicU64,
+    immutable_put_duration_us_total: AtomicU64,
+    head_cas_total: AtomicU64,
+    head_cas_duration_us_total: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -70,6 +78,14 @@ pub struct StorageMetricsSnapshot {
     pub bytes_written: u64,
     pub block_cache_hits: u64,
     pub block_cache_misses: u64,
+    pub stat_total: u64,
+    pub stat_duration_us_total: u64,
+    pub get_total: u64,
+    pub get_duration_us_total: u64,
+    pub immutable_put_total: u64,
+    pub immutable_put_duration_us_total: u64,
+    pub head_cas_total: u64,
+    pub head_cas_duration_us_total: u64,
 }
 
 /// Logical object operation understood by [`FaultInjector`].
@@ -153,6 +169,20 @@ impl StorageMetrics {
             bytes_written: self.inner.bytes_written.load(Ordering::Relaxed),
             block_cache_hits: self.inner.block_cache_hits.load(Ordering::Relaxed),
             block_cache_misses: self.inner.block_cache_misses.load(Ordering::Relaxed),
+            stat_total: self.inner.stat_total.load(Ordering::Relaxed),
+            stat_duration_us_total: self.inner.stat_duration_us_total.load(Ordering::Relaxed),
+            get_total: self.inner.get_total.load(Ordering::Relaxed),
+            get_duration_us_total: self.inner.get_duration_us_total.load(Ordering::Relaxed),
+            immutable_put_total: self.inner.immutable_put_total.load(Ordering::Relaxed),
+            immutable_put_duration_us_total: self
+                .inner
+                .immutable_put_duration_us_total
+                .load(Ordering::Relaxed),
+            head_cas_total: self.inner.head_cas_total.load(Ordering::Relaxed),
+            head_cas_duration_us_total: self
+                .inner
+                .head_cas_duration_us_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -185,6 +215,40 @@ impl StorageMetrics {
     fn record_delete(&self) {
         self.inner.deletes.fetch_add(1, Ordering::Relaxed);
     }
+
+    fn record_stat(&self, duration: Duration) {
+        self.inner.stat_total.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stat_duration_us_total
+            .fetch_add(duration_us(duration), Ordering::Relaxed);
+    }
+
+    fn record_get(&self, duration: Duration) {
+        self.inner.get_total.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .get_duration_us_total
+            .fetch_add(duration_us(duration), Ordering::Relaxed);
+    }
+
+    fn record_immutable_put(&self, duration: Duration) {
+        self.inner
+            .immutable_put_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .immutable_put_duration_us_total
+            .fetch_add(duration_us(duration), Ordering::Relaxed);
+    }
+
+    fn record_head_cas(&self, duration: Duration) {
+        self.inner.head_cas_total.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .head_cas_duration_us_total
+            .fetch_add(duration_us(duration), Ordering::Relaxed);
+    }
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Shared OpenDAL storage handle.
@@ -324,12 +388,10 @@ impl Storage {
     /// [`Storage::read_object`] so their bytes stay paired with a version token.
     pub async fn read_immutable_object(&self, path: &str) -> Result<ObjectBytes, StorageError> {
         self.inject_fault(FaultOperation::Read, path).await?;
-        let data = self
-            .operator
-            .read(path)
-            .await
-            .map_err(|err| map_read_error(path, err))?
-            .to_vec();
+        let started = Instant::now();
+        let data = self.operator.read(path).await;
+        self.metrics.record_get(started.elapsed());
+        let data = data.map_err(|err| map_read_error(path, err))?.to_vec();
         self.metrics.record_read(data.len());
         Ok(ObjectBytes { data, etag: None })
     }
@@ -337,27 +399,26 @@ impl Storage {
     pub(crate) async fn read(&self, path: &str) -> Result<ObjectBytes, StorageError> {
         self.inject_fault(FaultOperation::Read, path).await?;
         let (data, etag) = if self.is_process_local() {
-            let data = self
-                .operator
-                .read(path)
-                .await
-                .map_err(|err| map_read_error(path, err))?
-                .to_vec();
+            let started = Instant::now();
+            let data = self.operator.read(path).await;
+            self.metrics.record_get(started.elapsed());
+            let data = data.map_err(|err| map_read_error(path, err))?.to_vec();
             let etag = self.observe_local_etag(path, &data).await;
             (data, Some(etag))
         } else {
             // Observe an ETag before reading and, when supported, bind the GET
             // to that version.  This prevents a head payload from being paired
             // with a newer ETag during a concurrent commit.
-            let meta = self
-                .operator
-                .stat(path)
-                .await
-                .map_err(|err| map_read_error(path, err))?;
+            let started = Instant::now();
+            let meta = self.operator.stat(path).await;
+            self.metrics.record_stat(started.elapsed());
+            let meta = meta.map_err(|err| map_read_error(path, err))?;
             let etag = meta.etag().map(str::to_owned);
             let data = if let Some(expected) = &etag {
                 if self.operator.info().capability().read_with_if_match {
-                    self.operator
+                    let started = Instant::now();
+                    let data = self
+                        .operator
                         .read_options(
                             path,
                             options::ReadOptions {
@@ -365,22 +426,20 @@ impl Storage {
                                 ..Default::default()
                             },
                         )
-                        .await
-                        .map_err(|err| map_read_error(path, err))?
-                        .to_vec()
+                        .await;
+                    self.metrics.record_get(started.elapsed());
+                    data.map_err(|err| map_read_error(path, err))?.to_vec()
                 } else {
-                    self.operator
-                        .read(path)
-                        .await
-                        .map_err(|err| map_read_error(path, err))?
-                        .to_vec()
+                    let started = Instant::now();
+                    let data = self.operator.read(path).await;
+                    self.metrics.record_get(started.elapsed());
+                    data.map_err(|err| map_read_error(path, err))?.to_vec()
                 }
             } else {
-                self.operator
-                    .read(path)
-                    .await
-                    .map_err(|err| map_read_error(path, err))?
-                    .to_vec()
+                let started = Instant::now();
+                let data = self.operator.read(path).await;
+                self.metrics.record_get(started.elapsed());
+                data.map_err(|err| map_read_error(path, err))?.to_vec()
             };
             (data, etag)
         };
@@ -402,12 +461,10 @@ impl Storage {
             });
         }
         if self.is_process_local() {
-            let data = self
-                .operator
-                .read(path)
-                .await
-                .map_err(|err| map_read_error(path, err))?
-                .to_vec();
+            let started = Instant::now();
+            let data = self.operator.read(path).await;
+            self.metrics.record_get(started.elapsed());
+            let data = data.map_err(|err| map_read_error(path, err))?.to_vec();
             if content_etag(&data) != expected_etag {
                 return Err(StorageError::Conflict {
                     path: path.to_string(),
@@ -417,11 +474,10 @@ impl Storage {
             return Ok(());
         }
 
-        let meta = self
-            .operator
-            .stat(path)
-            .await
-            .map_err(|err| map_read_error(path, err))?;
+        let started = Instant::now();
+        let meta = self.operator.stat(path).await;
+        self.metrics.record_stat(started.elapsed());
+        let meta = meta.map_err(|err| map_read_error(path, err))?;
         let current_etag = meta.etag().ok_or_else(|| StorageError::MissingEtag {
             path: path.to_string(),
         })?;
@@ -443,7 +499,10 @@ impl Storage {
         if self.is_process_local() {
             let version_key = self.version_key(path);
             let mut versions = self.local_versions.lock().await;
-            match self.operator.stat(path).await {
+            let started = Instant::now();
+            let stat = self.operator.stat(path).await;
+            self.metrics.record_stat(started.elapsed());
+            match stat {
                 Ok(_) => {
                     return Err(StorageError::Conflict {
                         path: path.to_string(),
@@ -455,7 +514,9 @@ impl Storage {
                 Err(err) => return Err(err.into()),
             }
             let etag = content_etag(&data);
-            self.operator
+            let started = Instant::now();
+            let result = self
+                .operator
                 .write_options(
                     path,
                     data.clone(),
@@ -464,16 +525,17 @@ impl Storage {
                         ..Default::default()
                     },
                 )
-                .await
-                .map_err(|err| {
-                    if StorageError::is_condition_not_match(&err) {
-                        StorageError::Conflict {
-                            path: path.to_string(),
-                        }
-                    } else {
-                        err.into()
+                .await;
+            self.metrics.record_immutable_put(started.elapsed());
+            result.map_err(|err| {
+                if StorageError::is_condition_not_match(&err) {
+                    StorageError::Conflict {
+                        path: path.to_string(),
                     }
-                })?;
+                } else {
+                    err.into()
+                }
+            })?;
             versions.insert(version_key, etag.clone());
             self.metrics.record_write(data.len());
             Ok(ObjectBytes {
@@ -481,6 +543,7 @@ impl Storage {
                 etag: Some(etag),
             })
         } else {
+            let started = Instant::now();
             let meta = self
                 .operator
                 .write_options(
@@ -491,16 +554,17 @@ impl Storage {
                         ..Default::default()
                     },
                 )
-                .await
-                .map_err(|err| {
-                    if StorageError::is_condition_not_match(&err) {
-                        StorageError::Conflict {
-                            path: path.to_string(),
-                        }
-                    } else {
-                        err.into()
+                .await;
+            self.metrics.record_immutable_put(started.elapsed());
+            let meta = meta.map_err(|err| {
+                if StorageError::is_condition_not_match(&err) {
+                    StorageError::Conflict {
+                        path: path.to_string(),
                     }
-                })?;
+                } else {
+                    err.into()
+                }
+            })?;
             let etag = meta
                 .etag()
                 .map(str::to_owned)
@@ -531,10 +595,10 @@ impl Storage {
         if self.is_process_local() {
             let version_key = self.version_key(path);
             let mut versions = self.local_versions.lock().await;
-            let current_data = self
-                .operator
-                .read(path)
-                .await
+            let started = Instant::now();
+            let current_data = self.operator.read(path).await;
+            self.metrics.record_get(started.elapsed());
+            let current_data = current_data
                 .map_err(|err| map_read_error(path, err))?
                 .to_vec();
             let current = content_etag(&current_data);
@@ -545,18 +609,18 @@ impl Storage {
                 });
             }
             let etag = content_etag(&data);
-            self.operator
-                .write(path, data.clone())
-                .await
-                .map_err(|err| {
-                    if StorageError::is_condition_not_match(&err) {
-                        StorageError::Conflict {
-                            path: path.to_string(),
-                        }
-                    } else {
-                        err.into()
+            let started = Instant::now();
+            let result = self.operator.write(path, data.clone()).await;
+            self.metrics.record_head_cas(started.elapsed());
+            result.map_err(|err| {
+                if StorageError::is_condition_not_match(&err) {
+                    StorageError::Conflict {
+                        path: path.to_string(),
                     }
-                })?;
+                } else {
+                    err.into()
+                }
+            })?;
             versions.insert(version_key, etag.clone());
             self.metrics.record_write(data.len());
             Ok(ObjectBytes {
@@ -564,6 +628,7 @@ impl Storage {
                 etag: Some(etag),
             })
         } else {
+            let started = Instant::now();
             let meta = self
                 .operator
                 .write_options(
@@ -574,16 +639,17 @@ impl Storage {
                         ..Default::default()
                     },
                 )
-                .await
-                .map_err(|err| {
-                    if StorageError::is_condition_not_match(&err) {
-                        StorageError::Conflict {
-                            path: path.to_string(),
-                        }
-                    } else {
-                        err.into()
+                .await;
+            self.metrics.record_head_cas(started.elapsed());
+            let meta = meta.map_err(|err| {
+                if StorageError::is_condition_not_match(&err) {
+                    StorageError::Conflict {
+                        path: path.to_string(),
                     }
-                })?;
+                } else {
+                    err.into()
+                }
+            })?;
             let etag = meta
                 .etag()
                 .map(str::to_owned)
@@ -633,7 +699,10 @@ impl Storage {
         let cleanup = self.delete(&path).await;
         result?;
         cleanup?;
-        match self.operator.stat(&path).await {
+        let started = Instant::now();
+        let stat = self.operator.stat(&path).await;
+        self.metrics.record_stat(started.elapsed());
+        match stat {
             Err(error) if StorageError::is_not_found(&error) => {}
             Err(error) => return Err(error.into()),
             Ok(_) => {
@@ -655,7 +724,10 @@ impl Storage {
                 "object store failed strong read-after-write probe".to_string(),
             ));
         }
-        if self.operator.read_with(path).range(0..7).await?.to_vec() != b"newerdb" {
+        let started = Instant::now();
+        let range = self.operator.read_with(path).range(0..7).await;
+        self.metrics.record_get(started.elapsed());
+        if range?.to_vec() != b"newerdb" {
             return Err(StorageError::InvalidConfiguration(
                 "object store failed range-read probe".to_string(),
             ));
@@ -800,6 +872,38 @@ mod tests {
             current.bytes_written >= previous.bytes_written,
             "write byte total regressed"
         );
+        assert!(
+            current.stat_total >= previous.stat_total,
+            "stat counter regressed"
+        );
+        assert!(
+            current.stat_duration_us_total >= previous.stat_duration_us_total,
+            "stat duration total regressed"
+        );
+        assert!(
+            current.get_total >= previous.get_total,
+            "get counter regressed"
+        );
+        assert!(
+            current.get_duration_us_total >= previous.get_duration_us_total,
+            "get duration total regressed"
+        );
+        assert!(
+            current.immutable_put_total >= previous.immutable_put_total,
+            "immutable PUT counter regressed"
+        );
+        assert!(
+            current.immutable_put_duration_us_total >= previous.immutable_put_duration_us_total,
+            "immutable PUT duration total regressed"
+        );
+        assert!(
+            current.head_cas_total >= previous.head_cas_total,
+            "head CAS counter regressed"
+        );
+        assert!(
+            current.head_cas_duration_us_total >= previous.head_cas_duration_us_total,
+            "head CAS duration total regressed"
+        );
     }
 
     #[tokio::test]
@@ -822,14 +926,12 @@ mod tests {
             .expect("immutable write");
         let after_write = storage.metrics().snapshot();
         assert_monotonic(before, after_write);
-        assert_eq!(
-            after_write,
-            StorageMetricsSnapshot {
-                writes: 1,
-                bytes_written: first_len,
-                ..StorageMetricsSnapshot::default()
-            }
-        );
+        assert_eq!(after_write.writes, 1);
+        assert_eq!(after_write.bytes_written, first_len);
+        assert_eq!(after_write.stat_total, 1);
+        assert_eq!(after_write.get_total, 0);
+        assert_eq!(after_write.immutable_put_total, 1);
+        assert_eq!(after_write.head_cas_total, 0);
 
         let read = storage
             .read(&path)
@@ -838,16 +940,11 @@ mod tests {
         assert_eq!(read.data, first_data);
         let after_read = storage.metrics().snapshot();
         assert_monotonic(after_write, after_read);
-        assert_eq!(
-            after_read,
-            StorageMetricsSnapshot {
-                reads: 1,
-                bytes_read: first_len,
-                writes: 1,
-                bytes_written: first_len,
-                ..StorageMetricsSnapshot::default()
-            }
-        );
+        assert_eq!(after_read.reads, 1);
+        assert_eq!(after_read.bytes_read, first_len);
+        assert_eq!(after_read.writes, 1);
+        assert_eq!(after_read.bytes_written, first_len);
+        assert_eq!(after_read.get_total, 1);
 
         let first_etag = created.etag.as_deref().expect("immutable write ETag");
         let updated = storage
@@ -857,16 +954,13 @@ mod tests {
         assert_eq!(updated.data, replacement_data);
         let after_cas = storage.metrics().snapshot();
         assert_monotonic(after_read, after_cas);
-        assert_eq!(
-            after_cas,
-            StorageMetricsSnapshot {
-                reads: 1,
-                bytes_read: first_len,
-                writes: 2,
-                bytes_written: first_len + replacement_len,
-                ..StorageMetricsSnapshot::default()
-            }
-        );
+        assert_eq!(after_cas.reads, 1);
+        assert_eq!(after_cas.bytes_read, first_len);
+        assert_eq!(after_cas.writes, 2);
+        assert_eq!(after_cas.bytes_written, first_len + replacement_len);
+        assert_eq!(after_cas.get_total, 2);
+        assert_eq!(after_cas.immutable_put_total, 1);
+        assert_eq!(after_cas.head_cas_total, 1);
 
         let stale_cas = storage
             .write_if_match(&path, first_etag, b"stale-cas".to_vec())
@@ -877,22 +971,29 @@ mod tests {
         ));
         let after_stale_cas = storage.metrics().snapshot();
         assert_monotonic(after_cas, after_stale_cas);
-        assert_eq!(after_stale_cas, after_cas);
+        assert_eq!(after_stale_cas.reads, after_cas.reads);
+        assert_eq!(after_stale_cas.bytes_read, after_cas.bytes_read);
+        assert_eq!(after_stale_cas.writes, after_cas.writes);
+        assert_eq!(after_stale_cas.bytes_written, after_cas.bytes_written);
+        assert_eq!(after_stale_cas.deletes, after_cas.deletes);
+        assert_eq!(after_stale_cas.get_total, after_cas.get_total + 1);
+        assert_eq!(
+            after_stale_cas.immutable_put_total,
+            after_cas.immutable_put_total
+        );
+        assert_eq!(after_stale_cas.head_cas_total, after_cas.head_cas_total);
 
         storage.delete(&path).await.expect("delete object");
         let after_delete = storage.metrics().snapshot();
         assert_monotonic(after_stale_cas, after_delete);
-        assert_eq!(
-            after_delete,
-            StorageMetricsSnapshot {
-                reads: 1,
-                bytes_read: first_len,
-                writes: 2,
-                bytes_written: first_len + replacement_len,
-                deletes: 1,
-                ..StorageMetricsSnapshot::default()
-            }
-        );
+        assert_eq!(after_delete.reads, 1);
+        assert_eq!(after_delete.bytes_read, first_len);
+        assert_eq!(after_delete.writes, 2);
+        assert_eq!(after_delete.bytes_written, first_len + replacement_len);
+        assert_eq!(after_delete.deletes, 1);
+        assert_eq!(after_delete.get_total, 3);
+        assert_eq!(after_delete.immutable_put_total, 1);
+        assert_eq!(after_delete.head_cas_total, 1);
     }
 
     #[tokio::test]

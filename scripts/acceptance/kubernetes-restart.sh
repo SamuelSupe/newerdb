@@ -214,6 +214,16 @@ while (( $(date +%s) <= RECOVERY_DEADLINE )); do
             RECOVERY_ELAPSED=$(($(date +%s) - FAULT_EPOCH))
             break
         fi
+        # A service port-forward can keep its process alive after the backend
+        # container dies, while its stream remains unusable. Force a fresh
+        # tunnel before the next retry so a stale connection cannot consume
+        # the entire recovery budget.
+        if [[ -n "$PORT_FORWARD_PID" ]]; then
+            kill "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
+            wait "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
+            PORT_FORWARD_PID=""
+        fi
+        PORT_FORWARD_RECOVERED=0
     fi
     sleep 1
 done

@@ -6,6 +6,53 @@ All notable changes to NewerDB are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-08-29
+
+`0.3.0` is the current prerelease documentation target and an engineering
+preview, not a stable or production release. It is based on the r39 arm64
+diagnostic: one 120-second comparison round passed both single-round
+thresholds, but the exact three-round formal gate remains blocked.
+
+### Highlights
+
+- Per-database runtime `RwLock` handling for shared read paths and exclusive
+  checkpoint, restore, commit-apply, eviction, and DDL paths, with the
+  `GROUP_COMMIT_DELAY=Duration::ZERO` candidate retained for comparison.
+- Native 26-column resource sampling and phase counters for S3 stat/GET,
+  immutable PUT, head CAS, durable publish, cache, WAL, group commit, and
+  checkpoint timelines.
+- The bounded MinIO-backed single-active SQL shape, exact 4C8G acceptance
+  tooling, read-only-root container operation, and Kubernetes `Guaranteed`
+  deployment shape remain the supported scope.
+
+### Evidence and limitations
+
+- r39 used arm64/aarch64, exact NewerDB `4 CPU/8 GiB`, 10M rows, 256
+  connections, 64 active workers, and one 120-second round. It recorded
+  `438.663208` TPS, `205232us` p95, 52,679 operations, zero workload errors,
+  unrecovered errors, and protocol errors, successful rejection of connection 257,
+  reconnect, and cleanup. This is comparison evidence, not formal admission.
+- The formal requirement remains three 600-second rounds with median p95
+  `<=205.44 ms`, median TPS `>=380.483`, round variation `<=15%`, zero
+  unrecovered/protocol errors, the connection boundary, reconnect, and
+  cleanup. The r38/r39 pair is not a reproducible formal exit; P0-A remains
+  blocked.
+- The published-image Kubernetes P0-B r4 qualification passed the scoped
+  same-Pod PID 1 `SIGKILL` recovery in 36 seconds with unchanged Pod identity,
+  changed container identity, a `Guaranteed` 4C8G Pod, SQL read/write, and a
+  durable marker. It does not close P0-A or stable-release admission.
+- The r40 lease-precheck candidate was rejected on performance and reverted;
+  its result is retained as historical evidence rather than a v0.3.0 change.
+- `1 TiB` validation remains explicitly excluded and is not a blocker.
+
+### Distribution
+
+The versioned release image target is
+`ghcr.io/samuelsupe/newerdb:0.3.0`; the prerelease must not move the mutable
+`latest` tag. Archives and checksums are produced by the immutable `v0.3.0`
+tag workflow. This documentation change does not itself publish a tag or
+remote release.
+
 ## [0.2.0] - 2026-08-29
 
 `0.2.0` is published as a GitHub prerelease. It is a runnable engineering
@@ -101,5 +148,6 @@ production-readiness or customer-SLO claim.
   `RANGE`/other unexpanded window frames, and random-access state above the
   64 MiB execution boundary.
 
+[0.3.0]: https://github.com/SamuelSupe/newerdb/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SamuelSupe/newerdb/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SamuelSupe/newerdb/releases/tag/v0.1.0

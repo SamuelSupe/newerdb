@@ -11,16 +11,16 @@ as the durable authority. It combines a bounded SQL engine, immutable
 WAL/Manifest/SST storage, lease fencing, snapshots, and a custom TCP protocol
 in one workspace.
 
-> **v0.2.0 is a GitHub prerelease, not a production release.** It is runnable
-> and its bounded correctness and dual-architecture functional checks pass,
-> but the formal 4C8G latency/stability gate and same-Pod Kubernetes recovery
-> gate are not accepted. Publication does not establish a production SLO or
-> production readiness.
+> **v0.3.0 is an engineering-preview prerelease target, not a production
+> release.** It is based on the r39 arm64 single-round comparison, which passed
+> its comparison thresholds, while the exact 3x600 formal performance gate is
+> still blocked. The published-image Kubernetes recovery qualification is
+> carried forward separately; neither result establishes a production SLO.
 
 ## What it is
 
 NewerDB targets teams that want a small single-active SQL service whose local
-node can be replaced from object storage. For the v0.2.0 prerelease, the
+node can be replaced from object storage. For the v0.3.0 prerelease target, the
 formal deployment authority is MinIO; the compute node keeps caches, decoded
 blocks, spill files, and temporary state locally while the configured MinIO
 bucket and prefix hold committed state. A filesystem backend exists for
@@ -38,20 +38,26 @@ flowchart LR
     T -. lease + fencing + CAS .-> O
 ```
 
-## v0.2.0 prerelease scope
+## v0.3.0 prerelease scope
 
 The prerelease has one deliberately narrow, evidence-gated outcome:
 
 - one active NewerDB instance backed by MinIO;
-- an arm64 formal workload of point reads and writes against one 10M-row table,
-  with NewerDB constrained to exactly `4 CPU` and `8 GiB` in Docker or an
-  equivalent cgroup;
+- an arm64 point read/write workload against one 10M-row table, with NewerDB
+  constrained to exactly `4 CPU` and `8 GiB` in Docker or an equivalent cgroup;
 - a Kubernetes deployment/recovery shape using a `Guaranteed` Pod with equal
   `4 CPU` and `8 GiB` requests and limits;
 - functional release artifacts for arm64 and amd64, with performance claims
   restricted to arm64; and
 - same-Pod Kubernetes recovery after a PID 1 `SIGKILL`, including SQL read/write
-  and a durable marker within 60 seconds.
+  and a durable marker within 60 seconds, carried by the published-image r4
+  qualification.
+
+The current performance comparison is r39: arm64/aarch64, exact 4C8G
+NewerDB, 10M rows, 256 connections, 64 active workers, and one 120-second
+round. It recorded `438.663208` TPS and `205232us` p95 with zero workload
+errors, unrecovered errors, and protocol errors. This is a single-round comparison pass, not
+formal admission; the r38/r39 variance does not establish a reproducible exit.
 
 The formal performance gate is 256 connections, 64 active workers, and three
 600-second rounds. It requires median p95 latency `<=205.44 ms`, median TPS
@@ -66,35 +72,38 @@ resource-constrained cgroup is valid when the NewerDB resource limit is exact.
 The Kubernetes `Guaranteed` Pod is a separate deployment and same-Pod recovery
 gate.
 
-The v0.1.0 preview remains available as [historical release
-notes](docs/releases/v0.1.0.md). Its measurements and broader S3-compatible
-wording are not v0.2.0 acceptance evidence.
+The v0.2.0 prerelease remains available as [historical release
+notes](docs/releases/v0.2.0.md), and the v0.1.0 preview remains available as
+[historical release notes](docs/releases/v0.1.0.md). Their measurements and
+broader S3-compatible wording are not v0.3.0 acceptance evidence.
 
 The SQL and execution boundary is intentionally bounded. For example,
 `DECIMAL` follows the `rust_decimal` precision limit of 28, composite index
 lookups require equality for every indexed column, and a skewed spill
 partition above 64 MiB fails closed with SQLSTATE `54000`.
 
-## Install the v0.2.0 prerelease
+## Install the v0.3.0 prerelease
 
 Download the archive for Linux arm64 or x86_64 from the
-[v0.2.0 release](https://github.com/SamuelSupe/newerdb/releases/tag/v0.2.0),
+[v0.3.0 release](https://github.com/SamuelSupe/newerdb/releases/tag/v0.3.0),
 then verify it against the published checksum file:
 
 ```sh
-gh release download v0.2.0 --repo SamuelSupe/newerdb
+gh release download v0.3.0 --repo SamuelSupe/newerdb
 sha256sum --check SHA256SUMS
-tar -xzf newerdb-0.2.0-aarch64-unknown-linux-gnu.tar.gz
+tar -xzf newerdb-0.3.0-aarch64-unknown-linux-gnu.tar.gz
 ```
 
-For x86_64, use `newerdb-0.2.0-x86_64-unknown-linux-gnu.tar.gz`. The versioned
+For x86_64, use `newerdb-0.3.0-x86_64-unknown-linux-gnu.tar.gz`. The versioned
 multi-architecture container is:
 
 ```sh
-docker pull ghcr.io/samuelsupe/newerdb:0.2.0
+docker pull ghcr.io/samuelsupe/newerdb:0.3.0
 ```
 
-The prerelease deliberately does not update the GHCR `latest` tag.
+The prerelease deliberately does not update the GHCR `latest` tag. The tag
+workflow must publish the immutable v0.3.0 artifacts before these commands can
+download them.
 
 ## Quickstart: local development
 
@@ -121,7 +130,7 @@ allow_insecure_remote = false
 
 [storage]
 backend = "fs"
-root = "newerdb-v0.2-local-data"
+root = "newerdb-v0.3-local-data"
 region = "us-east-1"
 ```
 
@@ -134,7 +143,7 @@ environment; the CLI reads the same password from `NEWERDB_PASSWORD`.
 # Set NEWERDB_BOOTSTRAP_PASSWORD through your local secret manager first.
 target/release/newerdb admin init \
   --backend fs \
-  --root newerdb-v0.2-local-data
+  --root newerdb-v0.3-local-data
 target/release/newerdbd --config newerdb-local.toml
 ```
 
@@ -163,7 +172,7 @@ curl --fail http://127.0.0.1:7433/metrics
 
 ### MinIO and containers
 
-For the v0.2.0 prerelease shape, configure a MinIO bucket and unique root
+For the v0.3.0 prerelease shape, configure a MinIO bucket and unique root
 prefix, inject credentials through the environment or an external secret
 manager, and run the object-store semantic probe before opening traffic. The
 formal evidence boundary is MinIO-only; AWS S3 and unqualified provider
@@ -214,28 +223,33 @@ boundaries.
 
 ## Evidence, not promises
 
-The v0.2.0 acceptance packet is kept under
-[`.workflow/newerdb-v0-2/`](.workflow/newerdb-v0-2/). Its current disposition
-is `publishing_prerelease`: arm64/amd64 functional smoke is recorded, while
-the formal performance and same-Pod recovery gates are not accepted. The
-GitHub publication is an engineering preview and must not be described as a
+The v0.3.0 evidence remains auditable in the
+[v0.2 acceptance packet](.workflow/newerdb-v0-2/), which contains the
+historical run records and current gate state. v0.3.0 is based on r39, not on
+a new formal run. It is an engineering preview and must not be described as a
 release-admission pass or production-ready.
 
 | Candidate gate | Required evidence | Current status |
 | --- | --- | --- |
-| Formal arm64 MinIO run | 10M rows in one table; 256 connections; 64 active workers; 3 × 600s; one active NewerDB constrained to exactly 4 CPU/8 GiB in Docker or an equivalent cgroup | **EXECUTED** |
-| Formal thresholds | Median p95 `<=205.44 ms`; median TPS `>=380.483`; round-to-round variation `<=15%`; zero unrecovered/protocol errors; connection 257 rejected; reconnect and cleanup | **NOT ACCEPTED — p95/stability** |
-| Kubernetes deployment/recovery shape | `Guaranteed` Pod with equal 4 CPU/8 GiB requests and limits; same-Pod kubelet restart after PID 1 `SIGKILL` | **CONFIGURED; RECOVERY NOT ACCEPTED** |
-| Same-Pod recovery | PID 1 `SIGKILL`; unchanged Pod identity; kubelet restarts the container; SQL read/write and durable marker recover within 60s | **NOT ACCEPTED — injection did not restart container** |
-| Functional artifacts | arm64 and amd64 startup/point read-write evidence; performance evidence only for arm64 | **RECORDED (functional only)** |
-| Release artifacts | Immutable arm64/amd64 packages, image identifiers, and checksums | **GENERATED BY THE v0.2.0 TAG WORKFLOW** |
+| r39 comparison | arm64; exact 4 CPU/8 GiB NewerDB; 10M rows; 256 connections; 64 active workers; 1 × 120s | **PASS — single-round comparison only** |
+| Formal arm64 MinIO run | Same shape with 3 × 600s and all rounds retained | **BLOCKED — not a formal exit** |
+| Formal thresholds | Median p95 `<=205.44 ms`; median TPS `>=380.483`; variation `<=15%`; zero unrecovered/protocol errors; connection 257 rejected; reconnect and cleanup | **PENDING / NOT ACCEPTED** |
+| Published-image Kubernetes recovery | `Guaranteed` Pod with equal 4 CPU/8 GiB requests and limits; same-Pod PID 1 `SIGKILL`; SQL and durable marker within 60s | **PASS — P0-B r4 scoped qualification** |
+| Functional architecture | arm64 and amd64 startup/point read-write evidence; performance statements arm64-only | **RECORDED (functional scope)** |
 
-The historical [v0.1.0 evidence](docs/releases/v0.1.0.md) is retained for
-context only. It cannot satisfy the v0.2.0 candidate gate. The 1 TiB scenario
-is explicitly excluded and is not a blocker; broader provider, WAN, and
-multi-fault qualification is likewise outside this candidate.
+r39 recorded `438.663208` TPS, `205232us` p95, 52,679 operations, and zero
+workload errors, unrecovered errors, and protocol errors. It also rejected connection 257,
+reconnected successfully, and cleaned all run resources. The paired r38/r39
+single-round results are variance evidence, not proof of a reproducible formal
+exit.
 
-## v0.2.0 prerelease boundary
+The historical [v0.2.0 release notes](docs/releases/v0.2.0.md) and
+[v0.1.0 release notes](docs/releases/v0.1.0.md) remain available. Their
+measurements are retained for context and do not satisfy the v0.3.0 formal
+gate. The published-image P0-B r4 result is carried forward as a scoped
+recovery qualification; it does not establish v0.3.0 performance admission.
+
+## v0.3.0 prerelease boundary
 
 The candidate is limited to **one active NewerDB with MinIO durability**. The
 local filesystem is disposable, and the FS backend is for development and
@@ -250,7 +264,7 @@ PostgreSQL/MySQL wire compatibility, or performance on amd64. The Kubernetes
 60-second condition is only the scoped same-Pod PID 1 `SIGKILL` and kubelet
 container-restart check; it is not a general takeover promise.
 
-The following scenarios are explicitly excluded from v0.2.0 and are not
+The following scenarios are explicitly excluded from v0.3.0 and are not
 blockers: 1 TiB validation, TPC-C or general transaction workloads, AWS S3,
 Pod deletion, node failure, multi-node HA, automatic leader election, and
 local persistence. They must not be inferred from the candidate's MinIO or
@@ -264,8 +278,8 @@ partition above 64 MiB fails closed with SQLSTATE `54000`.
 Known SQL/DDL boundaries include `DROP COLUMN`, physical-rewrite or mixed
 DDL/DML forms, DDL savepoints, named windows, and `RANGE`/other unexpanded
 window frames. See the [architecture and status matrix](docs/architecture.md)
-and the [v0.2 acceptance packet](.workflow/newerdb-v0-2/) for capability
-boundaries and current evidence gaps.
+and the [acceptance packet](.workflow/newerdb-v0-2/) for capability boundaries
+and current evidence gaps.
 
 ## Documentation map
 
@@ -273,21 +287,23 @@ boundaries and current evidence gaps.
   format, lease/fencing, storage levels, SQL execution, protocol, and status.
 - [Operations guide](docs/operations.md) — MinIO-only candidate prerequisites, Docker,
   Kubernetes, health, snapshots, upgrade/rollback, and incident handling.
-- [v0.2.0 prerelease notes](docs/releases/v0.2.0.md) — delivered features,
-  failed/pending gates, and explicit exclusions.
+- [v0.3.0 prerelease notes](docs/releases/v0.3.0.md) — r39 comparison basis,
+  delivered hardening, release gates, and explicit exclusions.
+- [v0.2.0 release notes](docs/releases/v0.2.0.md) — prior prerelease evidence,
+  retained as historical context.
 - [v0.1.0 release notes](docs/releases/v0.1.0.md) — preview scope, evidence,
   known limitations, and upgrade notes (historical context).
-- [v0.2 acceptance packet](.workflow/newerdb-v0-2/) — candidate result schema,
-  gate state, and release policy.
+- [v0.2 acceptance packet](.workflow/newerdb-v0-2/) — retained result schema,
+  historical runs, current gate state, and release policy.
 
 ## Roadmap
 
-The v0.2.0 path is evidence-first:
+The v0.3.0 path is evidence-first:
 
-1. Complete the exact arm64 MinIO formal run and threshold review.
-2. Complete the same-Pod PID 1 `SIGKILL` recovery gate, including durable
-   marker validation within 60 seconds.
-3. Finalize immutable arm64 and amd64 release artifacts; keep performance
+1. Select and validate a focused P0-A candidate that closes the current
+   single-round variance gap.
+2. Complete the exact arm64 MinIO formal run and threshold review.
+3. Build immutable arm64 and amd64 v0.3.0 artifacts; keep performance
    conclusions arm64-only.
 4. Promote beyond prerelease only after every required result is recorded and
    accepted. The 1 TiB scenario remains excluded and is not a blocker.

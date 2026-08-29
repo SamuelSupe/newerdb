@@ -1776,6 +1776,55 @@ impl DurableState {
         })
     }
 
+    pub async fn evict_checkpoint_keys_and_loaded_rows_if_idle(
+        &self,
+        database_id: Uuid,
+        table_id: Uuid,
+        keys: &[Key],
+        runtime: &mut DatabaseRuntime,
+    ) -> usize {
+        let oldest_snapshot = runtime.oldest_active_snapshot();
+        let checkpoint_load_active = self.checkpoint_load_active(database_id);
+        let (key_sequence, loaded_tables) = {
+            let lazy_tables = self.lazy_tables.read().await;
+            let key_sequence = lazy_tables
+                .get(&(database_id, table_id))
+                .filter(|lazy| lazy.loaded_files.is_empty())
+                .map(|lazy| lazy.sequence)
+                .filter(|sequence| oldest_snapshot.is_none_or(|oldest| oldest >= *sequence));
+            let loaded_tables = if checkpoint_load_active {
+                Vec::new()
+            } else {
+                lazy_tables
+                    .iter()
+                    .filter_map(|((database, table), lazy)| {
+                        (*database == database_id
+                            && !lazy.loaded_files.is_empty()
+                            && oldest_snapshot.is_none_or(|oldest| oldest >= lazy.sequence))
+                        .then_some((*table, lazy.sequence))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (key_sequence, loaded_tables)
+        };
+
+        let mut evicted = key_sequence.map_or(0, |sequence| {
+            runtime.evict_checkpoint_keys(table_id, sequence, keys)
+        });
+        for (loaded_table_id, sequence) in &loaded_tables {
+            evicted += runtime.evict_checkpoint_table(*loaded_table_id, *sequence);
+        }
+        if !loaded_tables.is_empty() {
+            let mut lazy_tables = self.lazy_tables.write().await;
+            for (loaded_table_id, _) in loaded_tables {
+                if let Some(lazy) = lazy_tables.get_mut(&(database_id, loaded_table_id)) {
+                    lazy.loaded_files.clear();
+                }
+            }
+        }
+        evicted
+    }
+
     pub async fn remove_checkpoint_table(&self, database_id: Uuid, table_id: Uuid) {
         self.lazy_tables
             .write()
@@ -2440,13 +2489,30 @@ fn manifest_file_contains(file: &ManifestFile, key: &[u8]) -> bool {
 }
 
 fn manifest_files_for_keys(lazy: &LazyTable, keys: &[Key]) -> Vec<ManifestFile> {
+    if let [key] = keys {
+        return manifest_file_indices_for_key(lazy, key)
+            .into_iter()
+            .map(|index| lazy.files[index].clone())
+            .collect();
+    }
+
     let mut selected = BTreeSet::new();
+    for key in keys {
+        selected.extend(manifest_file_indices_for_key(lazy, key));
+    }
+
+    selected
+        .into_iter()
+        .map(|index| lazy.files[index].clone())
+        .collect()
+}
+
+fn manifest_file_indices_for_key(lazy: &LazyTable, key: &Key) -> Vec<usize> {
+    let mut selected = Vec::new();
     let l0_end = lazy.files.partition_point(|file| file.level == 0);
     for (index, file) in lazy.files[..l0_end].iter().enumerate() {
-        if !lazy.loaded_files.contains(&file.key)
-            && keys.iter().any(|key| manifest_file_contains(file, &key.0))
-        {
-            selected.insert(index);
+        if !lazy.loaded_files.contains(&file.key) && manifest_file_contains(file, &key.0) {
+            selected.push(index);
         }
     }
 
@@ -2454,29 +2520,23 @@ fn manifest_files_for_keys(lazy: &LazyTable, keys: &[Key]) -> Vec<ManifestFile> 
         let start = lazy.files.partition_point(|file| file.level < level);
         let end = lazy.files.partition_point(|file| file.level <= level);
         let files = &lazy.files[start..end];
-        for key in keys {
-            let upper = files.partition_point(|file| {
-                file.min_key
-                    .as_deref()
-                    .is_none_or(|minimum| minimum <= key.0.as_slice())
-            });
-            let Some(offset) = upper.checked_sub(1) else {
-                continue;
-            };
-            let file = &files[offset];
-            if file.row_count != 0
-                && !lazy.loaded_files.contains(&file.key)
-                && manifest_file_contains(file, &key.0)
-            {
-                selected.insert(start + offset);
-            }
+        let upper = files.partition_point(|file| {
+            file.min_key
+                .as_deref()
+                .is_none_or(|minimum| minimum <= key.0.as_slice())
+        });
+        let Some(offset) = upper.checked_sub(1) else {
+            continue;
+        };
+        let file = &files[offset];
+        if file.row_count != 0
+            && !lazy.loaded_files.contains(&file.key)
+            && manifest_file_contains(file, &key.0)
+        {
+            selected.push(start + offset);
         }
     }
-
     selected
-        .into_iter()
-        .map(|index| lazy.files[index].clone())
-        .collect()
 }
 
 fn manifest_index_file_contains(file: &ManifestIndexFile, key: &[u8]) -> bool {

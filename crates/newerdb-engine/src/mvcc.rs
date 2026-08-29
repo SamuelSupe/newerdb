@@ -752,6 +752,10 @@ impl DatabaseRuntime {
                 "checkpoint table is newer than the recovered runtime",
             ));
         }
+        let oldest_read_sequence = self
+            .active_snapshots
+            .oldest_read_sequence()
+            .unwrap_or(self.committed_sequence);
         let table = self.tables.entry(table_id).or_default();
         for (key, row) in entries {
             let versions = table.entry(key).or_default();
@@ -762,6 +766,7 @@ impl DatabaseRuntime {
                         "conflicting checkpoint entries share a table key and sequence",
                     ));
                 }
+                truncate_inactive_versions(versions, oldest_read_sequence);
                 continue;
             }
             let position = versions
@@ -769,8 +774,14 @@ impl DatabaseRuntime {
                 .position(|version| version.sequence < sequence)
                 .unwrap_or(versions.len());
             versions.insert(position, RowVersion { sequence, row });
+            // Checkpoint restoration may be a point load from a single SST
+            // block. Prune only this key here; scanning every row in every
+            // table made each lazy block restore scale with the whole
+            // database. A later explicit/global prune still handles keys that
+            // were not touched by this restore.
+            truncate_inactive_versions(versions, oldest_read_sequence);
         }
-        self.prune_inactive_versions();
+        self.prune_inactive_history();
         Ok(())
     }
 

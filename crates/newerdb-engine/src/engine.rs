@@ -103,7 +103,7 @@ enum RowEvent<'a> {
 
 const GROUP_COMMIT_QUEUE_CAPACITY: usize = 1_024;
 const GROUP_COMMIT_MAX_TRANSACTIONS: usize = 64;
-const GROUP_COMMIT_DELAY: Duration = Duration::from_millis(2);
+const GROUP_COMMIT_DELAY: Duration = Duration::ZERO;
 
 #[derive(Debug)]
 struct CommitRequest {
@@ -132,7 +132,7 @@ enum CommitRequestOutcome {
 struct CommitWorkerContext {
     database_id: Uuid,
     catalog: Arc<RwLock<Catalog>>,
-    runtime: Arc<Mutex<DatabaseRuntime>>,
+    runtime: Arc<RwLock<DatabaseRuntime>>,
     publication_gate: Arc<Mutex<()>>,
     durable: Option<Arc<DurableState>>,
     metrics: CommitMetrics,
@@ -144,6 +144,8 @@ struct CommitMetricsInner {
     wal_transactions: AtomicU64,
     grouped_batches: AtomicU64,
     max_transactions_per_batch: AtomicU64,
+    durable_publish_total: AtomicU64,
+    durable_publish_duration_us_total: AtomicU64,
 }
 
 /// Disposable process-local metrics for durable WAL publication batches.
@@ -159,6 +161,8 @@ pub struct CommitMetricsSnapshot {
     pub wal_transactions: u64,
     pub grouped_batches: u64,
     pub max_transactions_per_batch: u64,
+    pub durable_publish_total: u64,
+    pub durable_publish_duration_us_total: u64,
 }
 
 impl CommitMetrics {
@@ -171,6 +175,11 @@ impl CommitMetrics {
             max_transactions_per_batch: self
                 .inner
                 .max_transactions_per_batch
+                .load(Ordering::Relaxed),
+            durable_publish_total: self.inner.durable_publish_total.load(Ordering::Relaxed),
+            durable_publish_duration_us_total: self
+                .inner
+                .durable_publish_duration_us_total
                 .load(Ordering::Relaxed),
         }
     }
@@ -188,6 +197,19 @@ impl CommitMetrics {
             .max_transactions_per_batch
             .fetch_max(transactions, Ordering::Relaxed);
     }
+
+    fn record_durable_publish(&self, duration: Duration) {
+        self.inner
+            .durable_publish_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .durable_publish_duration_us_total
+            .fetch_add(duration_us(duration), Ordering::Relaxed);
+    }
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
@@ -226,7 +248,7 @@ impl Session {
 #[derive(Debug)]
 pub struct Engine {
     catalog: Arc<RwLock<Catalog>>,
-    runtimes: RwLock<HashMap<Uuid, Arc<Mutex<DatabaseRuntime>>>>,
+    runtimes: RwLock<HashMap<Uuid, Arc<RwLock<DatabaseRuntime>>>>,
     commit_queues: RwLock<HashMap<Uuid, mpsc::Sender<CommitRequest>>>,
     publication_gates: RwLock<HashMap<Uuid, Arc<Mutex<()>>>>,
     commit_metrics: CommitMetrics,
@@ -247,7 +269,7 @@ impl Engine {
             .map(|database| {
                 (
                     database.id,
-                    Arc::new(Mutex::new(DatabaseRuntime::default())),
+                    Arc::new(RwLock::new(DatabaseRuntime::default())),
                 )
             })
             .collect();
@@ -276,7 +298,7 @@ impl Engine {
                 recovered
                     .runtimes
                     .into_iter()
-                    .map(|(id, runtime)| (id, Arc::new(Mutex::new(runtime))))
+                    .map(|(id, runtime)| (id, Arc::new(RwLock::new(runtime))))
                     .collect(),
             ),
             commit_queues: RwLock::new(HashMap::new()),
@@ -306,7 +328,7 @@ impl Engine {
                 recovered
                     .runtimes
                     .into_iter()
-                    .map(|(id, runtime)| (id, Arc::new(Mutex::new(runtime))))
+                    .map(|(id, runtime)| (id, Arc::new(RwLock::new(runtime))))
                     .collect(),
             ),
             commit_queues: RwLock::new(HashMap::new()),
@@ -389,7 +411,7 @@ impl Engine {
                 }
                 let _table_load_guard = self.table_load_lock.write().await;
                 let runtime_handle = self.runtime(database.id).await?;
-                let runtime = runtime_handle.lock().await;
+                let runtime = runtime_handle.read().await;
                 if runtime
                     .oldest_active_snapshot()
                     .is_some_and(|oldest| oldest < runtime.committed_sequence)
@@ -432,7 +454,7 @@ impl Engine {
             let _publication_guard = publication_gate.lock().await;
             let _table_load_guard = self.table_load_lock.write().await;
             durable.activate_checkpoint_database(prepared).await?;
-            let mut runtime = runtime_handle.lock().await;
+            let mut runtime = runtime_handle.write().await;
             if runtime.committed_sequence < checkpoint_sequence {
                 durable.fence().await;
                 return Err(EngineError::new(
@@ -685,7 +707,7 @@ impl Engine {
                 };
                 let execution_gate = Arc::new(self.transaction_gate.clone().read_owned().await);
                 let runtime = self.runtime(session.database_id).await?;
-                let runtime = runtime.lock().await;
+                let runtime = runtime.read().await;
                 session.transaction =
                     Some(runtime.begin(isolation).with_execution_gate(execution_gate));
                 session.transactional_ddl = None;
@@ -790,7 +812,7 @@ impl Engine {
                 self.runtimes
                     .write()
                     .await
-                    .insert(id, Arc::new(Mutex::new(DatabaseRuntime::default())));
+                    .insert(id, Arc::new(RwLock::new(DatabaseRuntime::default())));
                 Ok(command("CREATE DATABASE", 0))
             }
             StatementKind::CreateUser(create) => self.create_user(create).await,
@@ -1204,7 +1226,7 @@ impl Engine {
         }
     }
 
-    async fn runtime(&self, database_id: Uuid) -> EngineResult<Arc<Mutex<DatabaseRuntime>>> {
+    async fn runtime(&self, database_id: Uuid) -> EngineResult<Arc<RwLock<DatabaseRuntime>>> {
         self.runtimes
             .read()
             .await
@@ -1229,7 +1251,7 @@ impl Engine {
             return Ok(());
         };
         let runtime = self.runtime(database_id).await?;
-        let mut runtime = runtime.lock().await;
+        let mut runtime = runtime.write().await;
         durable
             .evict_checkpoint_rows_if_idle(database_id, &mut runtime)
             .await;
@@ -1246,12 +1268,14 @@ impl Engine {
             return Ok(());
         };
         let runtime = self.runtime(database_id).await?;
-        let mut runtime = runtime.lock().await;
+        let mut runtime = runtime.write().await;
         durable
-            .evict_checkpoint_keys(database_id, table_id, keys, &mut runtime)
-            .await;
-        durable
-            .evict_loaded_checkpoint_rows_if_idle(database_id, &mut runtime)
+            .evict_checkpoint_keys_and_loaded_rows_if_idle(
+                database_id,
+                table_id,
+                keys,
+                &mut runtime,
+            )
             .await;
         Ok(())
     }
@@ -1266,7 +1290,7 @@ impl Engine {
         let committed_sequence = self
             .runtime(session.database_id)
             .await?
-            .lock()
+            .read()
             .await
             .committed_sequence;
         Ok(session
@@ -1289,7 +1313,7 @@ impl Engine {
             return Ok(());
         };
         let runtime = self.runtime(database_id).await?;
-        let mut runtime = runtime.lock().await;
+        let mut runtime = runtime.write().await;
         restore_checkpoint_blocks(&mut runtime, table_id, blocks)?;
         drop(runtime);
         durable
@@ -1325,7 +1349,7 @@ impl Engine {
             return Ok(());
         };
         let runtime = self.runtime(database_id).await?;
-        let mut runtime = runtime.lock().await;
+        let mut runtime = runtime.write().await;
         restore_checkpoint_blocks(&mut runtime, table_id, blocks)?;
         Ok(())
     }
@@ -1359,7 +1383,7 @@ impl Engine {
             return Ok(());
         };
         let runtime = self.runtime(database_id).await?;
-        let mut runtime = runtime.lock().await;
+        let mut runtime = runtime.write().await;
         restore_checkpoint_blocks(&mut runtime, table_id, blocks)?;
         drop(runtime);
         durable
@@ -1436,7 +1460,7 @@ impl Engine {
         let mut transaction = if let Some(transaction) = session.transaction.take() {
             transaction
         } else {
-            let runtime_guard = runtime.lock().await;
+            let runtime_guard = runtime.read().await;
             runtime_guard
                 .begin(IsolationLevel::Serializable)
                 .with_execution_gate(
@@ -1444,7 +1468,7 @@ impl Engine {
                 )
         };
         drop(checkpoint_load);
-        let runtime_guard = runtime.lock().await;
+        let runtime_guard = runtime.read().await;
         transaction.begin_statement(runtime_guard.committed_sequence)?;
         match operation(&runtime_guard, &mut transaction) {
             Ok(result) if explicit => {
@@ -1499,14 +1523,19 @@ impl Engine {
         let runtime = self.runtime(session.database_id).await?;
         let count_star_table = if let Some(table_id) = count_star_table.flatten() {
             runtime
-                .lock()
+                .read()
                 .await
                 .current_row_count(table_id)
                 .map(|_| table_id)
         } else {
             None
         };
-        let index_read_sequence = self.checkpoint_read_sequence(session).await?;
+        let index_read_sequence = match &access {
+            Some(crate::query::QueryAccessPath::Secondary { .. }) => {
+                Some(self.checkpoint_read_sequence(session).await?)
+            }
+            _ => None,
+        };
         for table_id in table_ids {
             if count_star_table == Some(table_id) {
                 continue;
@@ -1531,7 +1560,7 @@ impl Engine {
                         table_id,
                         *index_id,
                         key,
-                        index_read_sequence,
+                        index_read_sequence.expect("secondary access has a read sequence"),
                     )
                     .await?;
                 }
@@ -1543,7 +1572,7 @@ impl Engine {
         }
         let mut owned_transaction = None;
         if session.transaction.is_none() {
-            let runtime_guard = runtime.lock().await;
+            let runtime_guard = runtime.read().await;
             owned_transaction = Some(
                 runtime_guard
                     .begin(IsolationLevel::Serializable)
@@ -1558,7 +1587,7 @@ impl Engine {
             .as_mut()
             .or(owned_transaction.as_mut())
             .expect("transaction was created");
-        let runtime_guard = runtime.lock().await;
+        let runtime_guard = runtime.read().await;
         transaction.begin_statement(runtime_guard.committed_sequence)?;
         let catalog = self.catalog.read().await;
         let result = crate::query::execute(
@@ -1641,7 +1670,7 @@ impl Engine {
         }
 
         let runtime = self.runtime(session.database_id).await?;
-        let runtime = runtime.lock().await;
+        let runtime = runtime.read().await;
         let analyzed_sequence = runtime.committed_sequence;
         let mut updates = Vec::with_capacity(targets.len());
         for (table, columns) in &targets {
@@ -2002,7 +2031,7 @@ impl Engine {
         }
         *self.catalog.write().await = next;
         let runtime = self.runtime(session.database_id).await?;
-        let mut runtime = runtime.lock().await;
+        let mut runtime = runtime.write().await;
         for table_id in &table_ids {
             runtime.drop_table_data(*table_id);
         }
@@ -2082,7 +2111,7 @@ impl Engine {
         *self.catalog.write().await = next;
         self.runtime(session.database_id)
             .await?
-            .lock()
+            .write()
             .await
             .drop_table_data(target_id);
         if let Some(durable) = &self.durable {
@@ -2120,7 +2149,7 @@ impl Engine {
                 self.ensure_table_loaded(session.database_id, target.id)
                     .await?;
                 let runtime = self.runtime(session.database_id).await?;
-                let runtime = runtime.lock().await;
+                let runtime = runtime.read().await;
                 Some(prepare_alter_constraint(
                     &next,
                     &session.database_name,
@@ -2443,7 +2472,7 @@ impl Engine {
 
         let _transaction_barrier = self.transaction_gate.clone().write_owned().await;
         let runtime = self.runtime(database_id).await?;
-        let runtime = runtime.lock().await;
+        let runtime = runtime.read().await;
         let mut completed = self.catalog.read().await.clone();
         let index_definition = {
             let database = completed
@@ -3293,7 +3322,7 @@ async fn run_commit_worker(
 
 async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<CommitRequest>) {
     let _publication_guard = context.publication_gate.lock().await;
-    let mut runtime = context.runtime.lock().await;
+    let runtime = context.runtime.read().await;
     let catalog = context.catalog.read().await.clone();
     let base_sequence = runtime.committed_sequence;
     let mut staged_mutations = Vec::new();
@@ -3321,7 +3350,9 @@ async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<Commi
     }
 
     if accepted.is_empty() {
+        drop(runtime);
         if let Some(durable) = &context.durable {
+            let mut runtime = context.runtime.write().await;
             durable
                 .evict_checkpoint_rows_if_idle(context.database_id, &mut runtime)
                 .await;
@@ -3335,15 +3366,18 @@ async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<Commi
         .collect();
     drop(runtime);
     let sequence = if let Some(durable) = &context.durable {
-        durable
+        let started = Instant::now();
+        let sequence = durable
             .commit_database_transactions(context.database_id, wal_transactions)
-            .await
+            .await;
+        context.metrics.record_durable_publish(started.elapsed());
+        sequence
     } else {
         base_sequence
             .checked_add(1)
             .ok_or_else(|| EngineError::new("XX001", "commit sequence overflow"))
     };
-    let mut runtime = context.runtime.lock().await;
+    let mut runtime = context.runtime.write().await;
     let result = match sequence {
         Ok(sequence) => {
             if context.durable.is_some() {
@@ -3374,22 +3408,37 @@ async fn process_commit_batch(context: &CommitWorkerContext, requests: Vec<Commi
         let _ = commit.response.send(result.clone());
     }
     if let Some(durable) = &context.durable {
-        let mut checkpoint_keys = HashMap::<Uuid, Vec<Key>>::new();
-        for mutation in &staged_mutations {
-            checkpoint_keys
-                .entry(mutation.table_id())
-                .or_default()
-                .push(mutation.key().clone());
-        }
-        for (table_id, keys) in checkpoint_keys {
-            durable
-                .evict_checkpoint_keys(context.database_id, table_id, &keys, &mut runtime)
-                .await;
-        }
+        evict_committed_checkpoint_keys(
+            durable,
+            context.database_id,
+            &staged_mutations,
+            &mut runtime,
+        )
+        .await;
+    }
+}
+
+async fn evict_committed_checkpoint_keys(
+    durable: &DurableState,
+    database_id: Uuid,
+    staged_mutations: &[Mutation],
+    runtime: &mut DatabaseRuntime,
+) {
+    let mut checkpoint_keys = HashMap::<Uuid, Vec<Key>>::new();
+    for mutation in staged_mutations {
+        checkpoint_keys
+            .entry(mutation.table_id())
+            .or_default()
+            .push(mutation.key().clone());
+    }
+    for (table_id, keys) in checkpoint_keys {
         durable
-            .evict_loaded_checkpoint_rows_if_idle(context.database_id, &mut runtime)
+            .evict_checkpoint_keys(database_id, table_id, &keys, runtime)
             .await;
     }
+    durable
+        .evict_loaded_checkpoint_rows_if_idle(database_id, runtime)
+        .await;
 }
 
 fn prepare_commit_request(

@@ -474,7 +474,7 @@ require_commands() {
 
 sample_resources() {
     local output="$ARTIFACT_DIR/resource-samples.tsv"
-    printf 'timestamp_epoch\tnode_rss_kib\tminio_rss_kib\tvm_available_kib\tdocker_stats\tqueries_total\tcommits_total\tobject_reads_total\tobject_writes_total\tcache_hits_total\tcache_misses_total\twal_batches_total\tcheckpoint_in_progress\tcheckpoint_success_total\tcheckpoint_failure_total\tcheckpoint_last_duration_seconds\n' >"$output"
+    printf 'timestamp_epoch\tnode_rss_kib\tminio_rss_kib\tvm_available_kib\tdocker_stats\tqueries_total\tcommits_total\tobject_reads_total\tobject_writes_total\tcache_hits_total\tcache_misses_total\twal_batches_total\tcheckpoint_in_progress\tcheckpoint_success_total\tcheckpoint_failure_total\tcheckpoint_last_duration_seconds\tstorage_stat_total\tstorage_stat_duration_seconds_total\tstorage_get_total\tstorage_get_duration_seconds_total\tstorage_put_immutable_total\tstorage_put_immutable_duration_seconds_total\tstorage_head_cas_total\tstorage_head_cas_duration_seconds_total\tdurable_publish_total\tdurable_publish_duration_seconds_total\n' >"$output"
     : >"$RESOURCE_SAMPLER_ERRORS"
     : >"$ENVIRONMENT_PRESSURE"
     while true; do
@@ -488,7 +488,7 @@ sample_resources() {
         minio_rss="$(docker exec "$MINIO_NAME" cat /proc/1/status 2>>"$RESOURCE_SAMPLER_ERRORS" \
             | awk '$1 == "VmRSS:" && $2 ~ /^[0-9]+$/ { print $2; found = 1; exit } END { if (!found) exit 1 }' \
             || true)"
-        vm_available="$(runtime_available_memory_kib "$NODE_NAME" \
+        vm_available="$(runtime_available_memory_kib \
             2>>"$RESOURCE_SAMPLER_ERRORS" || true)"
         stats="$(docker stats --no-stream --format '{{.Name}}={{.CPUPerc}},{{.MemUsage}},{{.MemPerc}}' "$NODE_NAME" "$MINIO_NAME" 2>/dev/null | paste -sd ';' -)"
         metrics_snapshot="$(metrics 2>>"$RESOURCE_SAMPLER_ERRORS" || true)"
@@ -504,12 +504,27 @@ sample_resources() {
             $1 == "newerdb_checkpoints_total{result=\"success\"}" { checkpoint_success = $2 }
             $1 == "newerdb_checkpoints_total{result=\"failure\"}" { checkpoint_failure = $2 }
             $1 == "newerdb_checkpoint_last_duration_seconds" { checkpoint_last_duration = $2 }
+            $1 == "newerdb_storage_requests_total{operation=\"stat\"}" { storage_stat = $2 }
+            $1 == "newerdb_storage_request_duration_seconds_total{operation=\"stat\"}" { storage_stat_duration = $2 }
+            $1 == "newerdb_storage_requests_total{operation=\"get\"}" { storage_get = $2 }
+            $1 == "newerdb_storage_request_duration_seconds_total{operation=\"get\"}" { storage_get_duration = $2 }
+            $1 == "newerdb_storage_requests_total{operation=\"put_immutable\"}" { storage_put_immutable = $2 }
+            $1 == "newerdb_storage_request_duration_seconds_total{operation=\"put_immutable\"}" { storage_put_immutable_duration = $2 }
+            $1 == "newerdb_storage_requests_total{operation=\"head_cas\"}" { storage_head_cas = $2 }
+            $1 == "newerdb_storage_request_duration_seconds_total{operation=\"head_cas\"}" { storage_head_cas_duration = $2 }
+            $1 == "newerdb_durable_publish_total" { durable_publish = $2 }
+            $1 == "newerdb_durable_publish_duration_seconds_total" { durable_publish_duration = $2 }
             END {
-                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
                     queries + 0, commits + 0, object_reads + 0, object_writes + 0,
                     cache_hits + 0, cache_misses + 0, wal_batches + 0,
                     checkpoint_in_progress + 0, checkpoint_success + 0,
-                    checkpoint_failure + 0, checkpoint_last_duration + 0
+                    checkpoint_failure + 0, checkpoint_last_duration + 0,
+                    storage_stat + 0, storage_stat_duration + 0,
+                    storage_get + 0, storage_get_duration + 0,
+                    storage_put_immutable + 0, storage_put_immutable_duration + 0,
+                    storage_head_cas + 0, storage_head_cas_duration + 0,
+                    durable_publish + 0, durable_publish_duration + 0
             }
         ')"
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$timestamp" "${node_rss:-0}" "${minio_rss:-0}" "${vm_available:-0}" "$stats" "$metrics_values" >>"$output"
@@ -804,10 +819,11 @@ run_257_probe
 
 CURRENT_PHASE="baseline-workload"
 log "waiting for the $ROUNDS-round baseline to finish and release all sessions"
-set +e
-wait_baseline_container
-BASELINE_STATUS=$?
-set -e
+if wait_baseline_container; then
+    BASELINE_STATUS=0
+else
+    BASELINE_STATUS=$?
+fi
 if [[ -n "$SAMPLER_PID" ]]; then
     kill "$SAMPLER_PID" >/dev/null 2>&1 || true
     wait "$SAMPLER_PID" >/dev/null 2>&1 || true

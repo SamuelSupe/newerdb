@@ -14,7 +14,7 @@ RUN --mount=type=secret,id=cargo-ca,target=/run/secrets/cargo-ca,required=false 
 
 FROM debian:bookworm-slim AS runtime
 
-ARG VERSION=0.2.0
+ARG VERSION=0.3.0
 ARG REVISION=unknown
 
 LABEL org.opencontainers.image.title="NewerDB" \
