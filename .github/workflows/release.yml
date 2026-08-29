@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing immutable release tag to publish
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,6 +17,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RELEASE_IMAGE: ghcr.io/samuelsupe/newerdb
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
 
 jobs:
   verify:
@@ -18,9 +26,12 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Verify tag matches workspace version
         id: version
@@ -36,8 +47,9 @@ jobs:
               exit
             }
           ' Cargo.toml)
-          test "${GITHUB_REF_NAME}" = "v${version}"
+          test "${RELEASE_TAG}" = "v${version}"
           echo "version=${version}" >>"${GITHUB_OUTPUT}"
+          echo "source_sha=$(git rev-parse HEAD)" >>"${GITHUB_OUTPUT}"
 
   artifacts:
     name: ${{ matrix.target }} artifacts
@@ -56,6 +68,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.1
@@ -78,13 +92,18 @@ jobs:
           "target/${{ matrix.target }}/release/newerdb" --version
           "target/${{ matrix.target }}/release/newerdbd" --version
 
+      - name: Install release smoke tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep
+
       - name: Build and functionally smoke the release image
         shell: bash
         run: |
           image="newerdb:release-${{ matrix.target }}"
           docker build \
             --build-arg "VERSION=${{ needs.verify.outputs.version }}" \
-            --build-arg "REVISION=${{ github.sha }}" \
+            --build-arg "REVISION=${{ needs.verify.outputs.source_sha }}" \
             --tag "${image}" \
             .
           scripts/acceptance/container-functional-smoke.sh \
@@ -114,6 +133,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -139,7 +160,7 @@ jobs:
           sbom: true
           build-args: |
             VERSION=${{ needs.verify.outputs.version }}
-            REVISION=${{ github.sha }}
+            REVISION=${{ needs.verify.outputs.source_sha }}
           tags: |
             ${{ env.RELEASE_IMAGE }}:${{ needs.verify.outputs.version }}
 
@@ -152,6 +173,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
 
       - name: Download release archives
         uses: actions/download-artifact@v4
@@ -175,9 +198,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "${RELEASE_TAG}" \
             dist/*.tar.gz dist/SHA256SUMS dist/IMAGE-DIGESTS.txt \
             --verify-tag \
             --prerelease \
-            --title "NewerDB ${GITHUB_REF_NAME}" \
-            --notes-file "docs/releases/${GITHUB_REF_NAME}.md"
+            --title "NewerDB ${RELEASE_TAG}" \
+            --notes-file "docs/releases/${RELEASE_TAG}.md"
